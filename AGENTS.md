@@ -70,6 +70,11 @@
 - Follow established conventions and reuse existing behavior. Give each rule
   one owner. Keep unrelated fixes separate and avoid cosmetic changes to
   untouched code, tests and interfaces.
+- For each changed block, the author and reviewer independently ask, “Which
+  requirement would go unmet if we kept the base version or omitted this
+  addition?” Consider safety, tests and documentation even when the build
+  passes. If no requirement depends on the edit, the author drops it before
+  submission. Reviewers flag any that remain. Preserve other people’s edits.
 - Keep scratch work outside the project. Document lasting architectural
   decisions where maintainers already look for constraints.
 
