@@ -110,9 +110,9 @@
 - Evaluate human and automated review suggestions against the request, actual
   callers and available evidence. Identify the defect or unmet requirement
   before changing code, tests or automation. Apply the same test selection
-  rules to reviewer requests. If a suggestion adds no needed coverage or
-  expands scope without justification, explain why with evidence and resolve
-  the comment where authorized. A review suggestion alone does not expand scope.
+  rules to reviewer requests. If a proposed test adds no needed coverage or
+  a suggestion expands scope without justification, explain why with evidence
+  and resolve the comment where authorized.
 
 - Read the full proposed diff against its actual base before handoff. Check code,
   tests, and any templates or generated interfaces affected by the change.
@@ -215,7 +215,8 @@ Keep review-only requests read-only. Respect existing permissions throughout.
    Show that new behavior is missing for the expected reason and that preserved
    behavior works, or explain discrepancies. For prose, use explicit scenarios
    before editing. Record blocked checks honestly. The coordinator independently
-   checks the verification plan against the request and constraints before implementation.
+   checks the verification plan against the request and constraints before
+   implementation.
 3. The implementer changes production code to satisfy the written contract.
    Keep reviewer-owned tests intact. The reviewer then checks implementation
    read-only. Return production defects to the implementer and test defects
