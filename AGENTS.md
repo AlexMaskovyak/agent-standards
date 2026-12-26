@@ -78,6 +78,20 @@
 - Keep scratch work outside the project. Document lasting architectural
   decisions where maintainers already look for constraints.
 
+## Choose tests that catch real regressions
+
+- Every change needs verification. Before adding or changing a test, name the
+  supported behavior that could break, who relies on it and why existing tests
+  or tooling would miss the failure. Reuse existing coverage when it suffices.
+- Do not write tests that merely repeat configuration, assert dependency
+  versions, check third-party internals or duplicate another check. Test the
+  outcome the project promises through the entry point its callers use.
+- A dependency update alone does not require a new test. For example, if the
+  project uses a library to render HTML, verify the rendered output with the
+  existing suite. Skip tests for the library’s unused command-line tools.
+  If the update breaks escaping and no test catches it, add a regression test
+  for the affected output.
+
 ## Reviewable implementation history
 
 - Build with small, targeted commits. Each commit must represent one coherent step,
@@ -92,6 +106,13 @@
   requests that history shape.
 
 ## Review code and behavior
+
+- Evaluate human and automated review suggestions against the request, actual
+  callers and available evidence. Identify the defect or unmet requirement
+  before changing code, tests or automation. Apply the same test selection
+  rules to reviewer requests. If a suggestion adds no needed coverage or
+  expands scope without justification, explain why with evidence and resolve
+  the comment where authorized. A review suggestion alone does not expand scope.
 
 - Read the full proposed diff against its actual base before handoff. Check code,
   tests, and any templates or generated interfaces affected by the change.
@@ -188,12 +209,13 @@ Keep review-only requests read-only. Respect existing permissions throughout.
    behavior. Record durable architecture decisions in the project's existing
    constraints. Keep task plans in the session. For each requirement specify
    a test or a direct inspection that would reveal a violation.
-2. The reviewer challenges the contract and writes its acceptance tests first.
+2. The reviewer challenges the contract and selects existing checks first.
+   Write acceptance tests before implementation only for uncovered behavior.
    Limit writes to assigned tests and fixtures. Run them against the base.
    Show that new behavior is missing for the expected reason and that preserved
    behavior works, or explain discrepancies. For prose, use explicit scenarios
    before editing. Record blocked checks honestly. The coordinator independently
-   checks the tests against the request and constraints before implementation.
+   checks the verification plan against the request and constraints before implementation.
 3. The implementer changes production code to satisfy the written contract.
    Keep reviewer-owned tests intact. The reviewer then checks implementation
    read-only. Return production defects to the implementer and test defects
