@@ -8,7 +8,7 @@ With Git and Python 3.9 or later, run these commands once. They create a checkou
 
 ```sh
 git clone https://github.com/AlexMaskovyak/agent-standards.git "$HOME/.agents/agent-standards"
-"$HOME/.agents/agent-standards/install"
+python3 "$HOME/.agents/agent-standards/install.py"
 ```
 
 Keep optional private rules in `~/.agents/personal.md`, outside the checkout. Run the installer again after editing them. It appends them to the installed copy. Keep that copy private. Hosted reviewers need the applicable project rules in their own checkout.
@@ -42,7 +42,7 @@ ls -l "$HOME"/.t3/userdata/providers/antigravity/*/config/GEMINI.md
 GitHub merges do not update your machine automatically. Run this command from any directory to fetch and install the latest `origin/main` from a clean local `main` branch.
 
 ```sh
-"$HOME/.agents/agent-standards/install" --update
+python3 "$HOME/.agents/agent-standards/install.py" --update
 ```
 
 A successful install prints the commit and destination. Start a fresh session and ask which rules govern a rename. The reviewer should flag unnecessary refactors while enforcing standards on all changed work.
