@@ -43,8 +43,8 @@
   new and existing cases where relevant. Keep the investigation focused on the
   requested outcome.
 - If the requester names an item absent from the version being changed, check its
-  history and current consumers. Preserve it when the request requires it, even
-  if it has no callers. If the requester says to leave it removed, do so. Ask for
+  history and current consumers. Restore or include it when the request requires
+  it, even if it has no callers. If the requester says to leave it removed, do so. Ask for
   clarification only when the evidence and request do not settle the intended result.
 - Require concrete evidence for compatibility work, exceptions and extra layers.
   Identify the actual consumer, data or obligation that requires each one.
