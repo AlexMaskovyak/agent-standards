@@ -1,0 +1,73 @@
+#!/bin/sh
+# Install this clean checkout's committed rules. --update first advances main
+# to origin/main. Leave active rules intact if an input or Git operation fails.
+set -eu
+umask 077
+
+# Print the reason installation stopped and exit unsuccessfully.
+fail() {
+    printf '%s\n' "$1" >&2
+    exit 1
+}
+
+# Resolve the checkout independently of the caller's working directory.
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != --update ]; }; then
+    fail "Usage: install [--update]"
+fi
+CDPATH='' cd "$(dirname "$0")"
+changes=$(git status --porcelain --untracked-files=all)
+[ -z "$changes" ] || fail "Preserve local changes and retry from a clean checkout."
+
+# Recognize earlier installations without claiming unrelated user files.
+root=${HOME:?Set HOME}/.agents
+destination=$root/AGENTS.md
+private=$root/personal.md
+[ ! -L "$destination" ] || fail "Refusing to replace a link at $destination."
+if [ -e "$destination" ]; then
+    [ -f "$destination" ] || fail "Expected a file at $destination."
+    header=$(head -n 1 "$destination")
+    case "$header" in
+        '<!-- Local instructions built from ~/.agents/agent-standards/AGENTS.md at '*' and ~/.agents/personal.md. See ~/.agents/README.md before editing. -->'|\
+        '<!-- agent-standards '*', with personal.md -->')
+            [ -s "$private" ] || fail "Restore $private before installing." ;;
+        '<!-- agent-standards '*', public only -->') ;;
+        *) fail "Preserve the existing instructions at $destination before installing." ;;
+    esac
+fi
+
+# Never silently remove private instructions or read a directory as a file.
+source_label='public only'
+if [ -e "$private" ] || [ -L "$private" ]; then
+    [ -f "$private" ] && [ -s "$private" ] || fail "Expected nonempty rules in $private."
+    source_label='with personal.md'
+fi
+
+# Parse the remaining commands before an update can replace this script.
+{
+    # A fast-forward alone also succeeds when local main is ahead of origin.
+    if [ "$#" -eq 1 ]; then
+        branch=$(git branch --show-current)
+        [ "$branch" = main ] || fail "Switch to main before updating."
+        git fetch origin refs/heads/main
+        target=$(git rev-parse --verify FETCH_HEAD)
+        git merge-base --is-ancestor HEAD "$target" || fail "Local main has separate commits. Inspect git log before retrying."
+        git merge --ff-only "$target"
+    fi
+
+    # Write a complete private file beside the destination for atomic replacement.
+    revision=$(git rev-parse --verify HEAD)
+    size=$(git cat-file -s "$revision:AGENTS.md")
+    [ "$size" -gt 0 ] || fail "The selected revision contains empty rules."
+    mkdir -p "$root"
+    temporary=$(mktemp "$root/AGENTS.md.XXXXXXXX")
+    trap 'rm -f "$temporary"' EXIT
+    printf '<!-- agent-standards %s, %s -->\n\n' "$revision" "$source_label" > "$temporary"
+    git show "$revision:AGENTS.md" >> "$temporary"
+    if [ "$source_label" = 'with personal.md' ]; then
+        printf '\n' >> "$temporary"
+        cat "$private" >> "$temporary"
+    fi
+    mv "$temporary" "$destination"
+    printf 'Installed %s at %s\n' "$revision" "$destination"
+    exit 0
+}
