@@ -42,6 +42,9 @@
   including unchanged code, data, configuration and instructions. Check both
   new and existing cases where relevant. Keep the investigation focused on the
   requested outcome.
+- When a requested item is absent from the current base, inspect its history and
+  current consumers before deciding what to do. Apply the requester’s subsequent
+  clarification; do not restore an item they have asked to leave absent.
 - Require concrete evidence for compatibility work, exceptions and extra layers.
   Identify the actual consumer, data or obligation that requires each one.
   Existing behavior alone does not establish a requirement. Do not reintroduce
@@ -51,6 +54,10 @@
   worker and reviewer the original requirements and ask them to challenge the
   shared assumptions. If one proves wrong, correct it at the source, inform
   affected workers and verify the combined result.
+- When a check fails, inspect the failing job and reproduce the relevant check
+  on the head and actual base with comparable setup, dependencies and environment.
+  If they differ, investigate before attributing the failure. Record what was
+  reproduced and any limits; do not call a failure pre-existing on assumption.
 - Test the required behavior and check that prohibited behavior is absent.
   Check what happens across component boundaries. Passing tests, CI and review
   are evidence only for what they actually checked. Before recommending a merge
@@ -113,6 +120,11 @@
   rules to reviewer requests. If a proposed test adds no needed coverage or
   a suggestion expands scope without justification, explain why with evidence
   and resolve the comment where authorized.
+
+- For a reported behavior defect, compare the implementation and affected caller
+  on the actual base and head. State whether the change introduced it, it already
+  existed, or the evidence is inconclusive. Explain the evidence when declining
+  a finding; do not change behavior outside the requested scope without authority.
 
 - Read the full proposed diff against its actual base before handoff. Check code,
   tests, and any templates or generated interfaces affected by the change.
