@@ -28,7 +28,14 @@ For Claude Code, add this line to `~/.claude/CLAUDE.md` once, keeping your other
 @../.agents/AGENTS.md
 ```
 
-For T3, check each provider's configured home. For Codex, use the link above in that home instead of the default `~/.codex`. For Claude Code using the same home, the existing import applies. Check a fresh session for each provider after setup.
+For T3, check the provider settings for the home each assistant uses. Claude Code using the same home reads the existing import. For a shared Codex home such as `~/.t3/codex-shared`, use that path in the Codex link commands above.
+
+If you use these T3 profiles, the following commands read the configured links. Expect each to point to `~/.agents/AGENTS.md`. If the paths differ, check the provider's home and preserve existing instructions before changing any link.
+
+```sh
+ls -l "$HOME/.t3/codex-shared/AGENTS.md"
+ls -l "$HOME"/.t3/userdata/providers/antigravity/*/config/GEMINI.md
+```
 
 ## Apply updates
 

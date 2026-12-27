@@ -4,16 +4,20 @@
 set -eu
 umask 077
 
-# Print the reason installation stopped and exit unsuccessfully.
+# Write the required diagnostic message ($1) to stderr and exit with status 1.
 fail() {
     printf '%s\n' "$1" >&2
     exit 1
 }
 
+# Accept a local install or an explicit request to fetch main.
+case "$#" in
+    0) ;;
+    1) [ "$1" = --update ] || fail "Usage: install [--update]" ;;
+    *) fail "Usage: install [--update]" ;;
+esac
+
 # Resolve the checkout independently of the caller's working directory.
-if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != --update ]; }; then
-    fail "Usage: install [--update]"
-fi
 CDPATH='' cd "$(dirname "$0")"
 changes=$(git status --porcelain --untracked-files=all)
 [ -z "$changes" ] || fail "Preserve local changes and retry from a clean checkout."
