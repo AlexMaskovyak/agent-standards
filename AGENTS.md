@@ -54,10 +54,11 @@
   worker and reviewer the original requirements and ask them to challenge the
   shared assumptions. If one proves wrong, correct it at the source, inform
   affected workers and verify the combined result.
-- When a check fails, inspect the failing job and reproduce the relevant check
-  on the head and actual base with comparable setup, dependencies and environment.
-  If they differ, investigate before attributing the failure. Record what was
-  reproduced and any limits; do not call a failure pre-existing on assumption.
+- When a check fails, inspect the failing job. If its cause or whether the change
+  introduced it is uncertain, compare the relevant check on the head and actual
+  base with comparable setup, dependencies and environment. Investigate differing
+  results before attributing the failure. If comparison is unavailable, record
+  the evidence and limitation; do not call a failure pre-existing on assumption.
 - Test the required behavior and check that prohibited behavior is absent.
   Check what happens across component boundaries. Passing tests, CI and review
   are evidence only for what they actually checked. Before recommending a merge
