@@ -4,7 +4,7 @@
 
 ## Install on macOS or Linux
 
-With Git and a POSIX shell, run these commands once. They create a checkout and write the current commit's rules to `~/.agents/AGENTS.md`. If you already have this checkout, skip the clone. If it predates the installer, first run `git -C "$HOME/.agents/agent-standards" pull --ff-only origin main` on a clean `main` branch.
+With Git and Python 3.9 or later, run these commands once. They create a checkout and write the current commit's rules to `~/.agents/AGENTS.md`. If you already have a checkout, skip the clone and replace `$HOME/.agents/agent-standards` with its actual path in every command, including updates. If it predates the installer, first run `git -C "$HOME/.agents/agent-standards" pull --ff-only origin main` on a clean `main` branch.
 
 ```sh
 git clone https://github.com/AlexMaskovyak/agent-standards.git "$HOME/.agents/agent-standards"

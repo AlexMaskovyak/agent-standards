@@ -1,77 +1,134 @@
-#!/bin/sh
-# Install this clean checkout's committed rules. --update first advances main
-# to origin/main. Leave active rules intact if an input or Git operation fails.
-set -eu
-umask 077
+#!/usr/bin/env python3
+"""Install committed agent rules and optional private instructions for the current user."""
 
-# Write the required diagnostic message ($1) to stderr and exit with status 1.
-fail() {
-    printf '%s\n' "$1" >&2
-    exit 1
-}
+import argparse
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 
-# Accept a local install or an explicit request to fetch main.
-case "$#" in
-    0) ;;
-    1) [ "$1" = --update ] || fail "Usage: install [--update]" ;;
-    *) fail "Usage: install [--update]" ;;
-esac
+CHECKOUT = Path(__file__).resolve().parent
+RULES = Path.home() / ".agents" / "AGENTS.md"
+PRIVATE = RULES.with_name("personal.md")
+INSTALLED_HEADER = re.compile(rb"<!-- agent-standards [0-9a-f]{40}, (?P<source>public only|with personal[.]md) -->")
+LEGACY_HEADER = re.compile(
+    rb"<!-- Local instructions built from ~/\.agents/agent-standards/AGENTS\.md at [0-9a-f]{40}"
+    rb" and ~/\.agents/personal\.md\. See ~/\.agents/README\.md before editing\. -->"
+)
 
-# Resolve the checkout independently of the caller's working directory.
-CDPATH='' cd "$(dirname "$0")"
-changes=$(git status --porcelain --untracked-files=all)
-[ -z "$changes" ] || fail "Preserve local changes and retry from a clean checkout."
 
-# Recognize earlier installations without claiming unrelated user files.
-root=${HOME:?Set HOME}/.agents
-destination=$root/AGENTS.md
-private=$root/personal.md
-[ ! -L "$destination" ] || fail "Refusing to replace a link at $destination."
-if [ -e "$destination" ]; then
-    [ -f "$destination" ] || fail "Expected a file at $destination."
-    header=$(head -n 1 "$destination")
-    case "$header" in
-        '<!-- Local instructions built from ~/.agents/agent-standards/AGENTS.md at '*' and ~/.agents/personal.md. See ~/.agents/README.md before editing. -->'|\
-        '<!-- agent-standards '*', with personal.md -->')
-            [ -s "$private" ] || fail "Restore $private before installing." ;;
-        '<!-- agent-standards '*', public only -->') ;;
-        *) fail "Preserve the existing instructions at $destination before installing." ;;
-    esac
-fi
+def main() -> None:
+    """Install clean HEAD by default. Exit unsuccessfully on invalid input or Git or file errors."""
+    # Keep network access and branch changes explicit.
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--update", action="store_true", help="First advance clean main to origin/main.")
+    options = parser.parse_args()
 
-# Never silently remove private instructions or read a directory as a file.
-source_label='public only'
-if [ -e "$private" ] || [ -L "$private" ]; then
-    [ -f "$private" ] && [ -s "$private" ] || fail "Expected nonempty rules in $private."
-    source_label='with personal.md'
-fi
+    # Validate local inputs before advancing the checkout.
+    changes = git("status", "--porcelain", "--untracked-files=all")
+    if changes:
+        sys.exit("Preserve local changes and retry from a clean checkout.")
+    preferences = private_rules()
+    if options.update:
+        update_main()
 
-# Parse the remaining commands before an update can replace this script.
-{
+    # Pin the installed text and its provenance to the same commit.
+    revision = git("rev-parse", "--verify", "HEAD").strip().decode("ascii")
+    standards = git("show", f"{revision}:AGENTS.md")
+    if not standards.strip():
+        sys.exit("The selected revision contains empty rules.")
+    install_rules(revision, standards, preferences)
+    print(f"Installed {revision} at {RULES}")
+
+
+def private_rules() -> bytes:
+    """Read personal.md or return empty bytes on a public install. Reject lost rules and unsafe destinations."""
+    # Check ownership even for public installs with no private preferences.
+    requires_private = installed_rules_require_preferences()
+
+    # A missing private file must never silently remove previously installed rules.
+    public_only = not requires_private and not PRIVATE.exists() and not PRIVATE.is_symlink()
+    if public_only:
+        return b""
+    if not PRIVATE.is_file():
+        sys.exit(f"Restore {PRIVATE} before installing.")
+    preferences = PRIVATE.read_bytes()
+    if not preferences.strip():
+        sys.exit(f"Expected nonempty rules in {PRIVATE}.")
+    return preferences
+
+
+def installed_rules_require_preferences() -> bool:
+    """Return whether installed rules require personal.md. Reject links and unmanaged destinations."""
+    # Never redirect an installation or overwrite another client's instructions.
+    if RULES.is_symlink():
+        sys.exit(f"Refusing to replace a link at {RULES}.")
+    if not RULES.exists():
+        return False
+    if not RULES.is_file():
+        sys.exit(f"Expected a file at {RULES}.")
+
+    # The previous installer always included private instructions.
+    with RULES.open("rb") as current:
+        header = current.readline().rstrip()
+    if LEGACY_HEADER.fullmatch(header):
+        return True
+    installed = INSTALLED_HEADER.fullmatch(header)
+    if not installed:
+        sys.exit(f"Preserve the existing instructions at {RULES} before installing.")
+    return installed["source"] == b"with personal.md"
+
+
+def update_main() -> None:
+    """Fetch origin/main and fast-forward local main. Reject other branches and unpublished local history."""
     # A fast-forward alone also succeeds when local main is ahead of origin.
-    if [ "$#" -eq 1 ]; then
-        branch=$(git branch --show-current)
-        [ "$branch" = main ] || fail "Switch to main before updating."
-        git fetch origin refs/heads/main
-        target=$(git rev-parse --verify FETCH_HEAD)
-        git merge-base --is-ancestor HEAD "$target" || fail "Local main has separate commits. Inspect git log before retrying."
-        git merge --ff-only "$target"
-    fi
+    branch = git("branch", "--show-current").strip()
+    if branch != b"main":
+        sys.exit("Switch to main before updating.")
+    git("fetch", "origin", "refs/heads/main")
+    target = git("rev-parse", "--verify", "FETCH_HEAD").strip().decode("ascii")
+    local_commits = git("rev-list", "--max-count=1", f"{target}..HEAD")
+    if local_commits:
+        sys.exit("Local main has separate commits. Inspect git log before retrying.")
+    git("merge", "--ff-only", target)
 
-    # Write a complete private file beside the destination for atomic replacement.
-    revision=$(git rev-parse --verify HEAD)
-    size=$(git cat-file -s "$revision:AGENTS.md")
-    [ "$size" -gt 0 ] || fail "The selected revision contains empty rules."
-    mkdir -p "$root"
-    temporary=$(mktemp "$root/AGENTS.md.XXXXXXXX")
-    trap 'rm -f "$temporary"' EXIT
-    printf '<!-- agent-standards %s, %s -->\n\n' "$revision" "$source_label" > "$temporary"
-    git show "$revision:AGENTS.md" >> "$temporary"
-    if [ "$source_label" = 'with personal.md' ]; then
-        printf '\n' >> "$temporary"
-        cat "$private" >> "$temporary"
-    fi
-    mv "$temporary" "$destination"
-    printf 'Installed %s at %s\n' "$revision" "$destination"
-    exit 0
-}
+
+def install_rules(revision: str, standards: bytes, preferences: bytes) -> None:
+    """Replace the shared file atomically. A write failure leaves the previous file in place.
+
+    Args:
+        revision: Full Git commit ID for the public rules.
+        standards: Nonempty AGENTS.md bytes from that commit.
+        preferences: Private file bytes, empty for a public-only installation.
+    """
+    # Mark whether future installs need the private file.
+    label = "with personal.md" if preferences else "public only"
+    header = f"<!-- agent-standards {revision}, {label} -->\n\n".encode()
+    contents = header + standards
+    if preferences:
+        contents += b"\n" + preferences
+
+    # Stage beside the destination for a single rename on the same filesystem.
+    RULES.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(dir=RULES.parent) as directory:
+        pending = Path(directory) / RULES.name
+        pending.touch(mode=0o600)
+        pending.write_bytes(contents)
+        pending.replace(RULES)
+
+
+def git(*arguments: str) -> bytes:
+    """Run Git in this checkout and return raw output. Propagate command failures.
+
+    Args:
+        arguments: Git subcommand followed by its options and operands.
+    """
+    return subprocess.check_output(["git", *arguments], cwd=CHECKOUT)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))
