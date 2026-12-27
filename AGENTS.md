@@ -99,8 +99,17 @@
   addition?” Consider safety, tests and documentation even when the build
   passes. If no requirement depends on the edit, the author drops it before
   submission. Reviewers flag any that remain. Preserve other people’s edits.
-- Keep scratch work outside the project. Document lasting architectural
-  decisions where maintainers already look for constraints.
+- Keep all agent working files outside project directories and worktrees.
+  This includes plans, scratch notes, handoffs, progress reports, temporary
+  scripts, diff files, test output and verification logs. Hidden, ignored and
+  untracked files count too. Never put them in a project even temporarily
+  unless the requester explicitly asks for that specific file there.
+- Understand and verify the affected architecture as part of implementation.
+  Trace who owns the data, how it flows, where it changes, what can fail and
+  how recovery works. Create or update project documentation only when
+  requested or when it provides lasting value to users or maintainers.
+  Prefer updating an existing guide when one fits. Document lasting
+  architectural decisions where maintainers already look for constraints.
 
 ## Choose tests that catch real regressions
 
@@ -300,3 +309,59 @@ Keep review-only requests read-only. Respect existing permissions throughout.
   review coverage, test evidence and cross-PR compatibility before calling a
   change ready. Report missing or stale reviews, unresolved findings and
   untested behavior explicitly. Keep merge and deployment decisions separate.
+
+## Follow implementation through review and CI
+
+Follow authorized implementation through testing and review. Continue without
+asking for routine confirmation while an authorized next step remains.
+
+- Implement the requested change, inspect the diff, and address valid in-scope
+  review findings. Explain any disagreement with evidence. Add regression
+  coverage where appropriate.
+- Run relevant tests and exercise affected workflows end to end (E2E). Fix
+  in-scope failures and rerun verification. Report any skipped or blocked checks
+  and why.
+- When authorized, commit and push only the intended changes to the working
+  branch. Follow CI and review through completion. Investigate failures, fix
+  those in scope, push updates, and repeat until required checks pass and
+  actionable findings are resolved.
+- Request a GitHub Copilot review on each PR you open or take through
+  implementation. After pushing changes, request a fresh review for the new head
+  unless Copilot is already reviewing it or has reviewed it. Verify GitHub
+  recorded the request, address actionable findings and report if Copilot is
+  unavailable.
+- Before waiting or handing back, inspect the working tree, staged and untracked
+  files, local commits and remote head. Finish, test, commit and push all
+  authorized fixes first. Preserve unrelated work. A PR watch cannot advance
+  local edits or unpushed commits.
+- After every push, verify the latest remote commit SHA. Recheck CI, independent
+  review, Copilot review and unresolved discussions for that revision. Read
+  review summaries and inline comments, including late findings. Answer each
+  actionable finding with a verified fix or evidence for declining it. Repeat
+  after every correction.
+
+### Supervise delegated work through completion
+
+Give each session these completion rules and assign one owner to each PR.
+Arrange completion notifications or supported waits when launching work. Track
+each PR separately, including related frontend and API changes. A session ending
+triggers verification. On handoff, interruption, status check or resumption,
+reconcile the actual worktree, remote head, checks, reviews and watch state. If
+an owner stopped with authorized work remaining, resume that owner or take over
+without waiting for the requester to ask. Avoid duplicate writers. Honor
+explicit pauses and read-only requests.
+
+### Verify before reporting completion
+
+For each PR, confirm that all intended changes are pushed, the current head
+merges cleanly, relevant local tests and required CI passed, independent review
+covered the final diff, Copilot reviewed that exact SHA, and no actionable
+findings or unresolved review threads remain. A review request, a passing
+earlier revision or a completed session is insufficient. Distinguish Copilot
+feedback from required human approval. Report missing checks, unavailable
+reviews and pending approvals explicitly. Never claim an absent check passed.
+
+Report each PR link, verified SHA, test evidence, CI and review status, and any
+remaining work with its owner and next action. Keep the overall task open while
+any required PR is unfinished, unless explicitly handed back or genuinely
+blocked. Merge and deployment still require separate authorization.
