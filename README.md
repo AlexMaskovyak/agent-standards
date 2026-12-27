@@ -4,7 +4,9 @@
 
 ## Install on macOS or Linux
 
-With Git and Python 3.9 or later, run these commands once. They create a checkout and write the current commit's rules to `~/.agents/AGENTS.md`. If you already have a checkout, skip the clone and replace `$HOME/.agents/agent-standards` with its actual path in every command, including updates. If it predates the installer, first run `git -C "$HOME/.agents/agent-standards" pull --ff-only origin main` on a clean `main` branch.
+Each install replaces `~/.agents/AGENTS.md`. Move any instructions you want to keep into `~/.agents/personal.md` before the first install. Without that file, the installer writes only the repository rules.
+
+With Git and Python 3.9 or later, run these commands once. If you already have a checkout, skip the clone and replace `$HOME/.agents/agent-standards` with its actual path in every command, including updates. If it predates the installer, first run `git -C "$HOME/.agents/agent-standards" pull --ff-only origin main` on a clean `main` branch.
 
 ```sh
 git clone https://github.com/AlexMaskovyak/agent-standards.git "$HOME/.agents/agent-standards"
@@ -47,4 +49,4 @@ python3 "$HOME/.agents/agent-standards/install.py" --update
 
 A successful install prints the commit and destination. Start a fresh session and ask which rules govern a rename. The reviewer should flag unnecessary refactors while enforcing standards on all changed work.
 
-If installation fails, the previous rules remain active. Check the error and run `git -C "$HOME/.agents/agent-standards" status -sb`. Preserve local changes and resolve any divergent history before retrying. Restore missing private rules from your backup. If the destination contains separate instructions, preserve them outside the checkout before moving the file aside and retrying.
+If installation fails, the previous rules remain active. Check the error and run `git -C "$HOME/.agents/agent-standards" status -sb`. Preserve local changes and resolve any divergent history before retrying.

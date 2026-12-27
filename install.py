@@ -2,7 +2,6 @@
 """Install committed agent rules and optional private instructions for the current user."""
 
 import argparse
-import re
 import subprocess
 import sys
 import tempfile
@@ -11,11 +10,6 @@ from pathlib import Path
 CHECKOUT = Path(__file__).resolve().parent
 RULES = Path.home() / ".agents" / "AGENTS.md"
 PRIVATE = RULES.with_name("personal.md")
-INSTALLED_HEADER = re.compile(rb"<!-- agent-standards [0-9a-f]{40}, (?P<source>public only|with personal[.]md) -->")
-LEGACY_HEADER = re.compile(
-    rb"<!-- Local instructions built from ~/\.agents/agent-standards/AGENTS\.md at [0-9a-f]{40}"
-    rb" and ~/\.agents/personal\.md\. See ~/\.agents/README\.md before editing\. -->"
-)
 
 
 def main() -> None:
@@ -25,16 +19,18 @@ def main() -> None:
     changes = git("status", "--porcelain", "--untracked-files=all")
     if changes:
         sys.exit("Preserve local changes and retry from a clean checkout.")
+    if RULES.is_symlink():
+        sys.exit(f"Refusing to replace a link at {RULES}.")
     preferences = private_rules()
     if update_requested:
         update_main()
 
-    # Pin the installed text and its provenance to the same commit.
+    # Report the exact commit used for the installation.
     revision = commit_id("HEAD")
     standards = git("show", f"{revision}:AGENTS.md")
     if not standards.strip():
         sys.exit("The selected revision contains empty rules.")
-    install_rules(revision, standards, preferences)
+    install_rules(standards, preferences)
     print(f"Installed {revision} at {RULES}")
 
 
@@ -50,41 +46,17 @@ def parse_update_request() -> bool:
 
 
 def private_rules() -> bytes:
-    """Read personal.md or return empty bytes on a public install. Reject lost rules and unsafe destinations."""
-    # Check ownership even for public installs with no private preferences.
-    requires_private = installed_rules_require_preferences()
-
-    # A missing private file must never silently remove previously installed rules.
-    public_only = not requires_private and not PRIVATE.exists() and not PRIVATE.is_symlink()
-    if public_only:
+    """Return optional personal.md bytes. Reject empty files and invalid paths."""
+    # A missing file selects the shared rules alone.
+    missing = not PRIVATE.exists() and not PRIVATE.is_symlink()
+    if missing:
         return b""
     if not PRIVATE.is_file():
-        sys.exit(f"Restore {PRIVATE} before installing.")
+        sys.exit(f"Expected a file at {PRIVATE}.")
     preferences = PRIVATE.read_bytes()
     if not preferences.strip():
         sys.exit(f"Expected nonempty rules in {PRIVATE}.")
     return preferences
-
-
-def installed_rules_require_preferences() -> bool:
-    """Return whether installed rules require personal.md. Reject links and unmanaged destinations."""
-    # Never redirect an installation or overwrite another client's instructions.
-    if RULES.is_symlink():
-        sys.exit(f"Refusing to replace a link at {RULES}.")
-    if not RULES.exists():
-        return False
-    if not RULES.is_file():
-        sys.exit(f"Expected a file at {RULES}.")
-
-    # The previous installer always included private instructions.
-    with RULES.open("rb") as current:
-        header = current.readline().rstrip()
-    if LEGACY_HEADER.fullmatch(header):
-        return True
-    installed = INSTALLED_HEADER.fullmatch(header)
-    if not installed:
-        sys.exit(f"Preserve the existing instructions at {RULES} before installing.")
-    return installed["source"] == b"with personal.md"
 
 
 def update_main() -> None:
@@ -111,18 +83,15 @@ def commit_id(reference: str) -> str:
     return identifier.strip().decode("ascii")
 
 
-def install_rules(revision: str, standards: bytes, preferences: bytes) -> None:
+def install_rules(standards: bytes, preferences: bytes) -> None:
     """Replace the shared file atomically. A write failure leaves the previous file in place.
 
     Args:
-        revision: Full Git commit ID for the public rules.
-        standards: Nonempty AGENTS.md bytes from that commit.
+        standards: Nonempty AGENTS.md bytes from the selected commit.
         preferences: Private file bytes, empty for a public-only installation.
     """
-    # Mark whether future installs need the private file.
-    label = "with personal.md" if preferences else "public only"
-    header = f"<!-- agent-standards {revision}, {label} -->\n\n".encode()
-    contents = header + standards
+    # Separate the two Markdown sources with a blank line.
+    contents = standards
     if preferences:
         contents += b"\n" + preferences
 
