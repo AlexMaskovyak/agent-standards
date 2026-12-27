@@ -42,6 +42,10 @@
   including unchanged code, data, configuration and instructions. Check both
   new and existing cases where relevant. Keep the investigation focused on the
   requested outcome.
+- If the requester names an item absent from the version being changed, check its
+  history and current consumers. Preserve it when the request requires it, even
+  if it has no callers. If the requester says to leave it removed, do so. Ask for
+  clarification only when the evidence and request do not settle the intended result.
 - Require concrete evidence for compatibility work, exceptions and extra layers.
   Identify the actual consumer, data or obligation that requires each one.
   Existing behavior alone does not establish a requirement. Do not reintroduce
@@ -51,6 +55,12 @@
   worker and reviewer the original requirements and ask them to challenge the
   shared assumptions. If one proves wrong, correct it at the source, inform
   affected workers and verify the combined result.
+- When a check fails, read its output and identify the failed command. If it is
+  unclear whether the change caused the failure, compare that check on the
+  proposed commit and its actual base, using equivalent setup and each revision’s
+  declared dependencies. Investigate differing results and relevant environment
+  differences. If a comparable run is unavailable, report the evidence and
+  limitation; do not assume the failure existed before the change.
 - Test the required behavior and check that prohibited behavior is absent.
   Check what happens across component boundaries. Passing tests, CI and review
   are evidence only for what they actually checked. Before recommending a merge
@@ -113,6 +123,13 @@
   rules to reviewer requests. If a proposed test adds no needed coverage or
   a suggestion expands scope without justification, explain why with evidence
   and resolve the comment where authorized.
+
+- When a reviewer reports a behavior defect, inspect the affected code and caller
+  in both the proposed commit and its actual base. State whether the change
+  introduced the behavior, it existed before, or the evidence is inconclusive.
+  Judge the finding against the requested outcome: fix valid in-scope defects,
+  and explain the evidence and scope when declining a finding. Get authorization
+  before changing behavior outside the requested scope.
 
 - Read the full proposed diff against its actual base before handoff. Check code,
   tests, and any templates or generated interfaces affected by the change.
