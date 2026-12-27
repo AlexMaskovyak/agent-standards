@@ -78,6 +78,19 @@
 
 ## Keep work focused
 
+- The request defines what may change. Inspect the full diff, affected functions
+  and callers. Reading a file or editing one line gives no authority to clean
+  up the surrounding code. For a rename, update names, references and wording.
+  Leave existing control flow, helper boundaries and test structure alone unless
+  a specific requirement depends on changing them.
+- Enforce every applicable standard on new and changed work. Compare findings
+  with the actual base. Fix violations the change introduces or worsens. Fix
+  existing issues when the requester includes them or they prevent the required
+  outcome, including safety and mandatory checks. Make the smallest complete
+  correction. Never weaken a standard, test or check to keep a diff small.
+- Report unrelated existing issues separately. Leave them unchanged and keep
+  them out of the completion criteria. When the request is standards cleanup,
+  correct all violations within the requested scope.
 - Follow established conventions and reuse existing behavior. Give each rule
   one owner. Keep unrelated fixes separate and avoid cosmetic changes to
   untouched code, tests and interfaces.
@@ -195,9 +208,8 @@
   component boundary, verify the caller's result and the observable effect at
   the component that owns it. For example, check a saved record as well as the
   success response for a write.
-- When review identifies a recurring issue, inspect similar code in the changed
-  scope and apply the correction wherever it fits. Keep unrelated cleanup in
-  separate work.
+- When review identifies a recurring issue, inspect similar cases. Apply
+  “Keep work focused” to each case before changing it.
 
 ## Keep cross-cutting concerns out of individual implementations
 
@@ -250,6 +262,15 @@ Keep review-only requests read-only. Respect existing permissions throughout.
 
 ## Coordinate independent review
 
+- In every assignment and recheck, state the requested outcome, what must
+  stay unchanged and when work is complete. Pass these limits to every delegate.
+  Require reviewers to flag unnecessary edits and distinguish required fixes
+  from unrelated observations. For each fix, identify the unmet requirement
+  or the violation introduced or worsened by the change.
+- The coordinator checks that distinction before assigning corrections.
+  Remove unnecessary edits made for this task. End the correction cycle once
+  the requested work, standards, tests and reviews are satisfied. Unrelated
+  observations do not trigger another round.
 - Assign one owner per change. Give every PR a read-only review of the full
   diff by someone who authored none of it. The coordinator can do this if
   they wrote none of the diff. A test author can review production behavior
