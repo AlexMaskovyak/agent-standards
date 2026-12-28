@@ -78,6 +78,12 @@ A successful install prints the commit and destination. Start a fresh session an
 
 For checkout errors, inspect `git -C "$HOME/.agents/agent-standards" status -sb` and preserve local work before retrying. The installer checks for direct edits before fetching. A successful update can advance the checkout even if a later file write fails.
 
+## Concurrent changes
+
+Only one installer can publish files at a time. If another installer holds the lock, wait for it to finish and retry. Existing installations require atomic file exchange on macOS or Linux. If your system lacks this operation, the installer stops without replacing the active file.
+
+If an editor saves directly to the generated file during replacement, the installer checks the displaced file before updating the checkpoint. On a conflict, the newly generated rules are active, the checkpoint stays unchanged and the error identifies the saved edit in a private `install-*` directory. Compare that saved file with the active rules and copy any preferences you want to keep into `personal.md` before following recovery below. Keep the saved file until you verify the result.
+
 ## Recover your changes
 
 If the installer reports changed output or an invalid checkpoint, preserve the files first. The rules and checkpoint are replaced separately. An interruption between replacements can also cause a mismatch.

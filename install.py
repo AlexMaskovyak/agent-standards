@@ -2,6 +2,10 @@
 """Install committed agent rules and optional private instructions for the current user."""
 
 import argparse
+import ctypes
+import fcntl
+import os
+from typing import Optional
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -10,6 +14,11 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+# Native flags from macOS sys/stdio.h and Linux fcntl.h.
+RENAME_SWAP = 0x00000002
+RENAME_EXCHANGE = 2
+AT_FDCWD = -100
 
 CHECKOUT = Path(__file__).resolve().parent
 RULES = Path.home() / ".agents" / "AGENTS.md"
@@ -194,24 +203,74 @@ def install_rules(contents: bytes, state: dict[str, str], previous: dict[Path, b
 
     Stage both files before replacement. An interrupted second rename requires recovery.
     """
-    # Keep both files private and on the destination filesystem.
+    # Serialize the final comparison and both writes across all local checkouts.
     RULES.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with tempfile.TemporaryDirectory(dir=RULES.parent) as directory:
-        pending = Path(directory) / RULES.name
-        checkpoint = Path(directory) / STATE.name
-        pending.touch(mode=0o600)
-        pending.write_bytes(contents)
-        checkpoint.touch(mode=0o600)
-        checkpoint.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-
-        # Catch edits made during a slow fetch before replacing either file.
+    directory = os.open(RULES.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Another installer is writing rules. Retry after it finishes.")
         if local_files() != previous:
             sys.exit("Installation files changed during setup. Inspect them and retry.")
-        pending.replace(RULES)
-        try:
-            checkpoint.replace(STATE)
-        except OSError as error:
-            sys.exit(f"Rules installed but checkpoint failed: {error}. See README.md for recovery.")
+        publish_rules(contents, state, previous.get(RULES))
+    finally:
+        os.close(directory)
+
+
+def publish_rules(contents: bytes, state: dict[str, str], previous: Optional[bytes]) -> None:
+    """Publish combined bytes and checkpoint under lock. None means no prior rules.
+
+    Retain the private staging directory on failure so cleanup cannot erase a late edit.
+    """
+    # Stage on the destination filesystem. Keep the displaced file through checkpoint publication.
+    directory = Path(tempfile.mkdtemp(prefix="install-", dir=RULES.parent))
+    pending = directory / RULES.name
+    checkpoint = directory / STATE.name
+    pending.touch(mode=0o600)
+    pending.write_bytes(contents)
+    checkpoint.touch(mode=0o600)
+    checkpoint.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+    # A new file must never replace one created after the final comparison.
+    if previous is None:
+        os.link(pending, RULES)
+    else:
+        exchange_rules(pending)
+        displaced_regular_file = not pending.is_symlink() and pending.is_file()
+        unchanged = displaced_regular_file and pending.read_bytes() == previous
+        if not unchanged:
+            sys.exit(f"Concurrent edit saved at {pending}. Checkpoint unchanged. See README.md for recovery.")
+
+    # Publish only after inspecting the file actually displaced by the exchange.
+    try:
+        checkpoint.replace(STATE)
+    except OSError as error:
+        sys.exit(f"Rules installed but checkpoint failed: {error}. See README.md for recovery.")
+    pending.unlink()
+    directory.rmdir()
+
+
+def exchange_rules(pending: Path) -> None:
+    """Atomically swap staged and installed rules, leaving the displaced file at pending.
+
+    Raise OSError without replacing the rules if the platform or filesystem cannot swap.
+    """
+    # Python's replace discards the old directory entry. Use the native swap operation.
+    libc = ctypes.CDLL(None, use_errno=True)
+    source = os.fsencode(pending)
+    destination = os.fsencode(RULES)
+    if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        result = libc.renamex_np(source, destination, RENAME_SWAP)
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        result = libc.renameat2(AT_FDCWD, source, AT_FDCWD, destination, RENAME_EXCHANGE)
+    else:
+        raise OSError("Atomic file exchange is unavailable. Installed rules were preserved.")
+
+    # Surface the filesystem's actual error instead of falling back to a destructive rename.
+    if result != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), RULES)
 
 
 def git(*arguments: str) -> bytes:

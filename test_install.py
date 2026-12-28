@@ -1,6 +1,7 @@
 """Exercise the installer in temporary homes without contacting GitHub."""
 
 from datetime import datetime, timezone
+import fcntl
 from hashlib import sha256
 import json
 import os
@@ -10,6 +11,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+
+LOCK_REJECTION_TIMEOUT_SECONDS = 5
 
 
 class InstallationTests(unittest.TestCase):
@@ -135,3 +139,60 @@ class InstallationTests(unittest.TestCase):
 
         self.install(succeeds=False)
         self.assertEqual(self.state.read_text(), "{", "Preserve malformed state for inspection")
+
+    def test_late_edit_survives_final_replacement_without_advancing_checkpoint(self) -> None:
+        """Keep edits made after the final read available for manual recovery."""
+        self.install()
+        original = self.state.read_bytes()
+        self.private.write_text("Use local tools.")
+        # Inject an editor write at the last read without depending on process timing.
+        script = """
+import install
+
+read_files = install.local_files
+reads = 0
+
+def edit_after_final_read() -> dict[install.Path, bytes]:
+    '''Return the snapshot after simulating a late edit on the second read.'''
+    global reads
+    snapshot = read_files()
+    reads += 1
+    if reads == 2:
+        install.RULES.write_bytes(b"Late edit")
+    return snapshot
+
+install.local_files = edit_after_final_read
+install.main()
+"""
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", script], cwd=self.checkout,
+            env=self.environment, capture_output=True, text=True,
+        )
+
+        # The previous checkpoint and the actual edit must both survive.
+        self.assertNotEqual(result.returncode, 0, "A late edit must interrupt installation")
+        self.assertEqual(self.state.read_bytes(), original, "Keep the previous checkpoint")
+        recovery_files = (path for path in self.directory.rglob("*") if path.is_file())
+        contents = (path.read_bytes() for path in recovery_files)
+        self.assertIn(b"Late edit", contents, "The user must be able to recover the late edit")
+
+    def test_busy_install_directory_rejects_second_writer_without_changes(self) -> None:
+        """Reject concurrent installation promptly even when new private rules are pending."""
+        self.install()
+        original_rules = self.rules.read_bytes()
+        original_state = self.state.read_bytes()
+        self.private.write_text("Use local tools.")
+
+        # Hold the same lock as another installer and bound the wait for a rejection.
+        directory = os.open(self.directory, os.O_RDONLY)
+        self.addCleanup(os.close, directory)
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        result = subprocess.run(
+            [sys.executable, "-B", str(self.checkout / "install.py")], cwd=self.home,
+            env=self.environment, capture_output=True, text=True,
+            timeout=LOCK_REJECTION_TIMEOUT_SECONDS,
+        )
+
+        self.assertNotEqual(result.returncode, 0, "A second installer must fail promptly")
+        self.assertEqual(self.rules.read_bytes(), original_rules, "Keep the active rules")
+        self.assertEqual(self.state.read_bytes(), original_state, "Keep the checkpoint")
