@@ -102,29 +102,46 @@ Keep these files private. Save any wanted edits in the appropriate source and ve
 
 If the installer reports changed output or an invalid checkpoint, preserve the files first. The rules and checkpoint are replaced separately. An interruption between replacements can also cause a mismatch.
 
-1. From a clean checkout, run these commands in one shell. They create a private backup and show how the installed file differs from the current sources. Keep the output private. A difference makes `diff` exit with code 1. Stop on any other error.
+1. Close editors holding the active rules open and stop other installers. Start in the root of your clean agent-standards checkout, wherever you cloned it. If the active file is missing, restore it from a trusted backup first. These commands create a private backup and compare it with local sources. Keep the output private. Only `diff` exit code 1 means differences. Stop on any other error.
 
    ```sh
-   cd "$HOME/.agents"
-   backup=$(mktemp -d "$HOME/.agents/recovery.XXXXXXXX")
-   cp AGENTS.md "$backup/"
-   if test -f install-state.json; then cp install-state.json "$backup/"; fi
-   git -C agent-standards show HEAD:AGENTS.md > "$backup/expected.md"
-   if test -f personal.md; then
-     printf '\n' >> "$backup/expected.md"
-     cat personal.md >> "$backup/expected.md"
-   fi
-   diff -u "$backup/expected.md" AGENTS.md
+   checkout=$(pwd -P) &&
+     test -f "$checkout/install.py" &&
+     rules="$HOME/.agents" &&
+     backup=$(mktemp -d "$rules/recovery.XXXXXXXX") &&
+     cp "$rules/AGENTS.md" "$backup/" &&
+     git -C "$checkout" show HEAD:AGENTS.md > "$backup/expected.md" &&
+     (
+       set -e
+       if test -f "$rules/install-state.json"; then
+         cp "$rules/install-state.json" "$backup/"
+       fi
+       if test -f "$rules/personal.md"; then
+         printf '\n' >> "$backup/expected.md"
+         cat "$rules/personal.md" >> "$backup/expected.md"
+       fi
+       diff -u "$backup/expected.md" "$backup/AGENTS.md"
+     )
    ```
 
-2. Review the differences. Save any private instructions you want to keep in `personal.md`. Keep shared changes in Git. Confirm the backup contains your original instructions before continuing. If the installed file is missing, recover it from a trusted backup before proceeding.
-3. Once you have reconciled the sources, use the same shell to move the old files aside and rebuild. This temporarily removes the active file. If installation fails, restore it with `cp "$backup/AGENTS.md" AGENTS.md` and inspect the error.
+2. Review the differences and confirm the backup contains your original instructions. Save wanted private edits in `~/.agents/personal.md`. Keep shared changes in Git. Leave the active file unchanged.
+3. In the same shell, run the following commands once. They build and check the replacement in the backup directory before replacing either live file. The final check should print `Current`. On failure, keep the backup and inspect the error. If only the rules were replaced, both versions are available. Restart from step 1 after fixing the error.
 
    ```sh
-   if test -f install-state.json; then mv install-state.json "$backup/old-state.json"; fi
-   mv AGENTS.md "$backup/old-rules.md" &&
-     python3 agent-standards/install.py &&
-     python3 agent-standards/install.py --check
+   (
+     set -e
+     : "${backup:?Run step 1 first}" "${checkout:?Run step 1 first}" "${rules:?Run step 1 first}"
+     mkdir "$backup/.agents"
+     if test -f "$rules/personal.md"; then
+       cp "$rules/personal.md" "$backup/.agents/"
+     fi
+     HOME="$backup" python3 "$checkout/install.py"
+     HOME="$backup" python3 "$checkout/install.py" --check
+     cmp "$rules/AGENTS.md" "$backup/AGENTS.md"
+     mv "$backup/.agents/AGENTS.md" "$rules/AGENTS.md"
+     mv "$backup/.agents/install-state.json" "$rules/install-state.json"
+     python3 "$checkout/install.py" --check
+   )
    ```
 
 ## Test the installer
