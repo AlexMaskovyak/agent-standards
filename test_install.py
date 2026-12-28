@@ -224,7 +224,25 @@ install.main()
                          "The old handle must not change the new rules")
         self.install("--check")
 
+    def test_mixed_promotion_accepts_git_converted_line_endings(self) -> None:
+        """Promote and commit public changes when Git checks out CRLF working files."""
+        self.checkout_crlf_rules()
+        self.verify_mixed_promotion()
+
+    def checkout_crlf_rules(self) -> None:
+        """Ask Git to produce a clean CRLF working copy of the committed LF rules."""
+        # Force a fresh checkout so Git cannot reuse the original file.
+        self.git("-C", str(self.checkout), "config", "core.autocrlf", "true")
+        public = self.checkout / "AGENTS.md"
+        public.unlink()
+        self.git("-C", str(self.checkout), "checkout-index", "--force", "--index", "AGENTS.md")
+        self.assertEqual(public.read_bytes(), b"Check regressions.\r\n", "Git must supply CRLF rules")
+
     def test_mixed_promotion_previews_both_sources_and_requires_explicit_approval(self) -> None:
+        """Exercise both approval paths and commit the public changes with LF rules."""
+        self.verify_mixed_promotion()
+
+    def verify_mixed_promotion(self) -> None:
         """Only approved public edits enter the working tree, unstaged and without private data."""
         self.private.write_text("# Private\nUse local tools.\n")
         self.install()
@@ -259,13 +277,25 @@ install.main()
         self.install("--check")
 
     def test_private_promotion_leaves_public_rules_unchanged_and_checkpoint_current(self) -> None:
+        """Update preferences without changing the public LF source."""
+        self.verify_private_promotion()
+
+    def test_private_promotion_preserves_git_converted_line_endings(self) -> None:
+        """Keep the public CRLF working file byte-for-byte intact when editing preferences."""
+        self.checkout_crlf_rules()
+        self.verify_private_promotion()
+
+    def verify_private_promotion(self) -> None:
         """A private-only change can be checked immediately without a Git commit."""
+        public = self.checkout / "AGENTS.md"
+        original = public.read_bytes()
         self.private.write_text("# Private\nUse local tools.\n")
         self.install()
         self.rules.write_text("Check regressions.\n\n# Private\nUse offline tools.\n")
 
         self.install("--promote", answer="promote\n")
 
+        self.assertEqual(public.read_bytes(), original, "A private edit must leave public bytes untouched")
         self.assertEqual(self.private.read_text(), "# Private\nUse offline tools.\n", "Save the preference")
         self.install("--check")
 

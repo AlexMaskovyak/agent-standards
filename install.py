@@ -118,6 +118,8 @@ def promote(revision: str, sources: Sources, files: dict[Path, bytes], dry_run: 
     if sources == original == proposed:
         print("No edits to promote.")
         return
+    # Keep the exact checkout bytes for detecting edits during approval.
+    checkout_public = (CHECKOUT / "AGENTS.md").read_bytes()
     if not original.private:
         print("No private source was installed. All edits below would enter Git.")
     if sources == proposed:
@@ -131,7 +133,7 @@ def promote(revision: str, sources: Sources, files: dict[Path, bytes], dry_run: 
     print("Review the public diff for private information. Type promote to approve:", flush=True)
     if sys.stdin.readline().rstrip("\r\n") != "promote":
         sys.exit("Promotion cancelled.")
-    apply_promotion(revision, sources, proposed, files)
+    apply_promotion(revision, sources, proposed, files, checkout_public)
 
 
 def installed_sources(raw: bytes, saved: dict[str, str], current: Sources) -> Sources:
@@ -200,9 +202,12 @@ def preview_lines(content: bytes) -> list[str]:
     return text.splitlines(keepends=True)
 
 
-def apply_promotion(revision: str, sources: Sources, proposed: Sources, files: dict[Path, bytes]) -> None:
+def apply_promotion(
+    revision: str, sources: Sources, proposed: Sources, files: dict[Path, bytes], checkout_public: bytes
+) -> None:
     """Recheck the approved revision, sources and local files under lock before saving proposed bytes.
 
+    Compare checkout_public exactly as read before approval, including Git line endings.
     Preserve the active file. Leave public changes unstaged and defer checkpointing until committed.
     """
     # Reject changed inputs, including an editor save while the preview was open.
@@ -213,7 +218,8 @@ def apply_promotion(revision: str, sources: Sources, proposed: Sources, files: d
             sys.exit("Installation changed during review. Preview again.")
         if public.is_symlink() or PRIVATE.is_symlink():
             sys.exit("Promotion requires regular source files.")
-        if Sources(public.read_bytes(), private_rules()) != sources:
+        expected_checkout = checkout_bytes(checkout_public, sources.public, proposed.public)
+        if public.read_bytes() != checkout_public or private_rules() != sources.private:
             sys.exit("Sources changed during review. Preview again.")
 
         # Keep displaced originals in a private recovery directory, even after success.
@@ -229,12 +235,14 @@ def apply_promotion(revision: str, sources: Sources, proposed: Sources, files: d
             files = {**files, STATE: STATE.read_bytes()}
 
         if proposed.public != sources.public:
-            save_source(public, sources.public, proposed.public, backup)
+            save_source(public, checkout_public, expected_checkout, backup)
         if proposed.private != sources.private:
             save_source(PRIVATE, sources.private, proposed.private, backup)
 
-        # Verify the real source files before accepting the result.
-        rebuilt = combined_rules(public.read_bytes(), private_rules())
+        # Verify checkout bytes separately. Installation always uses Git blob bytes.
+        if public.read_bytes() != expected_checkout:
+            sys.exit("Public rules changed during promotion. Inspect the recovery directory.")
+        rebuilt = combined_rules(proposed.public, private_rules())
         if rebuilt != files[RULES] or local_files() != files:
             sys.exit("Verification failed. Preserve the recovery directory and inspect the sources.")
         if proposed.public != sources.public:
@@ -244,6 +252,20 @@ def apply_promotion(revision: str, sources: Sources, proposed: Sources, files: d
         write_checkpoint(backup / STATE.name, state)
         (backup / STATE.name).replace(STATE)
         print("Promotion verified and checkpoint updated.")
+
+
+def checkout_bytes(current: bytes, committed: bytes, approved: bytes) -> bytes:
+    """Render approved public rules using the checkout's original line endings.
+
+    Accept current bytes matching the committed Git blob or its CRLF checkout.
+    Reject other differences before writing either source.
+    """
+    # Git can expand LF on checkout even though the installed rules come from HEAD.
+    if current == committed:
+        return approved
+    if current == committed.replace(b"\n", b"\r\n"):
+        return approved.replace(b"\n", b"\r\n")
+    sys.exit("Public checkout differs from the committed rules. Inspect it before promotion.")
 
 
 def save_source(path: Path, before: bytes, after: bytes, backup: Path) -> None:
