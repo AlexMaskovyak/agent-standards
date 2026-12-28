@@ -2,34 +2,51 @@
 
 [Read the engineering standards](AGENTS.md) for writing code, designing tests and reviewing changes across projects and coding assistants.
 
-For example, a coordinator defines what a rejected write must leave untouched. The reviewer proves that with a test before implementation. The implementer makes the change. The coordinator checks both the stored result and the architecture.
+## Install on macOS or Linux
 
-## Retrieve a local copy
+Each install replaces `~/.agents/AGENTS.md`. Move any instructions you want to keep into `~/.agents/personal.md` before the first install. Without that file, the installer writes only the repository rules.
 
-With Git installed, run these commands once from a directory where you want to keep the standards. They create a local checkout and display the revision.
-
-```sh
-git clone https://github.com/AlexMaskovyak/agent-standards.git
-git -C agent-standards rev-parse HEAD
-```
-
-If the directory already exists, check its remote and local changes before updating. From the parent directory, these commands read the current configuration and working state.
+With Git and Python 3.9 or later, run these commands once. If you already have a checkout, skip the clone and replace `$HOME/.agents/agent-standards` with its actual path in every command, including updates. If it predates the installer, first run `git -C "$HOME/.agents/agent-standards" pull --ff-only origin main` on a clean `main` branch.
 
 ```sh
-git -C agent-standards remote get-url origin
-git -C agent-standards status --short
+git clone https://github.com/AlexMaskovyak/agent-standards.git "$HOME/.agents/agent-standards"
+python3 "$HOME/.agents/agent-standards/install.py"
 ```
 
-Only update a clean checkout of this repository. The following command downloads and applies changes if the local history can advance without a merge.
+Keep optional private rules in `~/.agents/personal.md`, outside the checkout. Run the installer again after editing them. It appends them to the installed copy. Keep that copy private. Hosted reviewers need the applicable project rules in their own checkout.
+
+## Connect assistants once
+
+Point each assistant at `~/.agents/AGENTS.md` once. The installer leaves client settings alone. For example, if Codex has no existing instructions, run these commands to create a link. If the link command fails, inspect the existing file and preserve any rules you need.
 
 ```sh
-git -C agent-standards pull --ff-only
+mkdir -p "$HOME/.codex"
+ln -s "$HOME/.agents/AGENTS.md" "$HOME/.codex/AGENTS.md"
 ```
 
-If the update fails, preserve local edits and inspect the differing revisions before proceeding.
+For Claude Code, add this line to `~/.claude/CLAUDE.md` once, keeping your other instructions. Run `/context` in a new session and look for `.agents/AGENTS.md` under memory files.
 
-## Use the standards
+```text
+@../.agents/AGENTS.md
+```
 
-Point each assistant's supported instruction file at the same reviewed copy of AGENTS.md. Keep personal settings outside the checkout. Give hosted reviewers access to project rules in the repository they review. They may have no access to local files.
+For T3, check the provider settings for the home each assistant uses. Claude Code using the same home reads the existing import. For a shared Codex home such as `~/.t3/codex-shared`, use that path in the Codex link commands above.
 
-Check a fresh session in a project without its own instructions. Ask it to identify the source of the rules and describe who writes the tests. Then check a project with its own constraints and confirm the assistant can identify both sources.
+If you use these T3 profiles, the following commands read the configured links. Expect each to point to `~/.agents/AGENTS.md`. If the paths differ, check the provider's home and preserve existing instructions before changing any link.
+
+```sh
+ls -l "$HOME/.t3/codex-shared/AGENTS.md"
+ls -l "$HOME"/.t3/userdata/providers/antigravity/*/config/GEMINI.md
+```
+
+## Apply updates
+
+GitHub merges do not update your machine automatically. Run this command from any directory to fetch and install the latest `origin/main` from a clean local `main` branch.
+
+```sh
+python3 "$HOME/.agents/agent-standards/install.py" --update
+```
+
+A successful install prints the commit and destination. Start a fresh session and ask which rules govern a rename. The reviewer should flag unnecessary refactors while enforcing standards on all changed work.
+
+If installation fails, the previous rules remain active. Check the error and run `git -C "$HOME/.agents/agent-standards" status -sb`. Preserve local changes and resolve any divergent history before retrying.
