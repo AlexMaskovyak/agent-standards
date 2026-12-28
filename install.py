@@ -2,9 +2,15 @@
 """Install committed agent rules and optional private instructions for the current user."""
 
 import argparse
+from base64 import b64decode, b64encode
+from contextlib import contextmanager
+from dataclasses import dataclass
+from difflib import unified_diff
+from typing import Iterator
 import ctypes
 import fcntl
 import os
+import stat
 from typing import Optional
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -25,13 +31,15 @@ def main() -> None:
     """Check local rules or install a clean revision. Stop before updating if edits could be lost."""
     # Compare the installed file with the previous output before changing the checkout.
     options = parse_options()
-    if git("--no-optional-locks", "status", "--porcelain", "--untracked-files=all"):
-        sys.exit("Preserve local changes and retry from a clean checkout.")
+    clean_checkout()
     preferences = private_rules()
     revision = commit_id("HEAD")
     standards = public_rules(revision)
     contents = combined_rules(standards, preferences)
     previous = local_files()
+    if options.promote:
+        promote(revision, Sources(standards, preferences), previous, options.dry_run)
+        return
     checkpoint = verified_checkpoint(previous, contents)
 
     # A check always uses local inputs and never initializes a missing checkpoint.
@@ -52,8 +60,7 @@ def main() -> None:
         contents = combined_rules(standards, preferences)
 
     # Bind the checkpoint to exactly the bytes being installed.
-    state = fingerprints(revision, standards, preferences, contents)
-    state["installed_at"] = datetime.now(timezone.utc).isoformat()
+    state = installation_state(revision, Sources(standards, preferences), contents)
     install_rules(contents, state, previous)
     print(f"Installed {revision} at {RULES}")
 
@@ -65,10 +72,203 @@ def parse_options() -> argparse.Namespace:
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--update", action="count", default=0, help="Advance clean main and install.")
     modes.add_argument("--check", action="count", default=0, help="Check local files without writing or fetching.")
+    modes.add_argument("--promote", action="store_true", help="Review active edits and approve source changes.")
+    parser.add_argument("--dry-run", action="store_true", help="Preview promotion without writing or prompting.")
     options = parser.parse_args()
+    if options.dry_run and not options.promote:
+        parser.error("--dry-run requires --promote")
     if max(options.update, options.check) > 1:
         parser.error("Specify each option only once.")
     return options
+
+
+def clean_checkout() -> None:
+    """Stop on local Git changes without refreshing the index on disk."""
+    if git("--no-optional-locks", "status", "--porcelain", "--untracked-files=all"):
+        sys.exit("Preserve local changes and retry from a clean checkout.")
+
+
+@dataclass(frozen=True)
+class Sources:
+    """Keep public standards and local preferences separate throughout review."""
+
+    public: bytes
+    private: bytes
+
+
+def promote(revision: str, sources: Sources, files: dict[Path, bytes], dry_run: bool) -> None:
+    """Preview active edits against the installed sources. Write only after explicit approval.
+
+    Use the clean checkout revision, current sources and local file snapshot.
+    A dry run never prompts or writes. Public changes require a later commit.
+    """
+    # Refuse to guess the origin of untracked content.
+    if RULES.parent.resolve().is_relative_to(CHECKOUT):
+        sys.exit("Keep the private rules directory outside the public checkout.")
+    if STATE not in files or RULES not in files:
+        sys.exit("Promotion requires installed rules and a checkpoint. See README.md for recovery.")
+    saved = checkpoint_fields(files[STATE])
+    active = files[RULES]
+    original = installed_sources(files[STATE], saved, sources)
+    proposed = split_edits(active, original)
+
+    # A committed public promotion can now be recorded without rewriting either source.
+    if sources not in (original, proposed):
+        sys.exit("Sources changed independently. Reconcile them manually before promotion.")
+    if sources == original == proposed:
+        print("No edits to promote.")
+        return
+    if not original.private:
+        print("No private source was installed. All edits below would enter Git.")
+    if sources == proposed:
+        print("Sources already match. Approval will refresh only the local checkpoint.")
+    show_changes("Public AGENTS.md", original.public, proposed.public)
+    show_changes("Private personal.md", original.private, proposed.private)
+    if dry_run:
+        return
+
+    # Require approval of this preview, including any content destined for Git.
+    print("Review the public diff for private information. Type promote to approve:", flush=True)
+    if sys.stdin.readline().rstrip("\r\n") != "promote":
+        sys.exit("Promotion cancelled.")
+    apply_promotion(revision, sources, proposed, files)
+
+
+def installed_sources(raw: bytes, saved: dict[str, str], current: Sources) -> Sources:
+    """Recover the installed public revision and private snapshot from validated checkpoint bytes.
+
+    Older checkpoints can use current private bytes only if every saved hash matches.
+    """
+    # Never infer the previous private text from a modified generated file.
+    encoded = json.loads(raw).get("private_snapshot")
+    try:
+        private = current.private if encoded is None else b64decode(encoded, validate=True)
+    except (TypeError, ValueError):
+        sys.exit("Invalid private snapshot. See README.md for recovery.")
+    revision = saved["revision"]
+    public = public_rules(revision)
+    expected = fingerprints(revision, public, private, combined_rules(public, private))
+    if expected != saved:
+        sys.exit("Cannot reconstruct installed sources. See README.md for recovery.")
+    return Sources(public, private)
+
+
+def split_edits(active: bytes, original: Sources) -> Sources:
+    """Separate active bytes using the original private first line. Reject ambiguous boundaries."""
+    # With no private source, every proposed change requires public review.
+    if not active.strip():
+        sys.exit("Cannot promote empty rules.")
+    if not original.private:
+        return Sources(active, b"")
+
+    # The separator belongs to the installer. Never include it in either source.
+    header = original.private.split(b"\n", 1)[0]
+    marker = b"\n" + header + b"\n"
+    baseline = combined_rules(original.public, original.private)
+    header_counts = (text.split(b"\n").count(header) for text in (baseline, active))
+    unique = all(count == 1 for count in header_counts)
+    if not header.strip() or not unique:
+        sys.exit("Ambiguous private boundary. Restore the unique first line of personal.md.")
+    boundary = (active + b"\n").find(marker)
+    if boundary < 0:
+        sys.exit("Missing public rules before the private section.")
+    proposed = Sources(active[:boundary], active[boundary + 1:])
+    has_separator = proposed.public.endswith(b"\n") or not original.public.endswith(b"\n")
+    if not proposed.public.strip() or not has_separator:
+        sys.exit("Keep the blank line before the private section.")
+    # A moved heading must not silently reclassify existing private lines.
+    private_lines = set(original.private.splitlines()) - set(original.public.splitlines())
+    exposed = private_lines.intersection(proposed.public.splitlines())
+    if any(line.strip() for line in exposed):
+        sys.exit("Private lines crossed into public rules. Reconcile the boundary manually.")
+    return proposed
+
+
+def show_changes(label: str, before: bytes, after: bytes) -> None:
+    """Print a local unified diff of the named UTF-8 source, including missing final newlines."""
+    # Preserve line endings so a final newline edit is visible.
+    old = before.decode().splitlines(keepends=True)
+    new = after.decode().splitlines(keepends=True)
+    for line in unified_diff(old, new, fromfile=label, tofile=label):
+        print(line, end="" if line.endswith("\n") else "\n\\ No newline at end of file\n")
+
+
+def apply_promotion(revision: str, sources: Sources, proposed: Sources, files: dict[Path, bytes]) -> None:
+    """Recheck the approved revision, sources and local files under lock before saving proposed bytes.
+
+    Preserve the active file. Leave public changes unstaged and defer checkpointing until committed.
+    """
+    # Reject changed inputs, including an editor save while the preview was open.
+    public = CHECKOUT / "AGENTS.md"
+    with installation_lock():
+        clean_checkout()
+        if local_files() != files or commit_id("HEAD") != revision:
+            sys.exit("Installation changed during review. Preview again.")
+        if public.is_symlink() or PRIVATE.is_symlink():
+            sys.exit("Promotion requires regular source files.")
+        if Sources(public.read_bytes(), private_rules()) != sources:
+            sys.exit("Sources changed during review. Preview again.")
+
+        # Keep displaced originals in a private recovery directory, even after success.
+        backup = Path(tempfile.mkdtemp(prefix="promotion-", dir=RULES.parent))
+        print(f"Recovery directory: {backup}")
+        # Older hash-only checkpoints need the old private bytes for post-commit review.
+        prior = json.loads(files[STATE])
+        if proposed.public != sources.public and "private_snapshot" not in prior:
+            prior["private_snapshot"] = b64encode(sources.private).decode("ascii")
+            staged = backup / STATE.name
+            write_checkpoint(staged, prior)
+            staged.replace(STATE)
+            files = {**files, STATE: STATE.read_bytes()}
+
+        if proposed.public != sources.public:
+            save_source(public, sources.public, proposed.public, backup)
+        if proposed.private != sources.private:
+            save_source(PRIVATE, sources.private, proposed.private, backup)
+
+        # Verify the real source files before accepting the result.
+        rebuilt = combined_rules(public.read_bytes(), private_rules())
+        if rebuilt != files[RULES] or local_files() != files:
+            sys.exit("Verification failed. Preserve the recovery directory and inspect the sources.")
+        if proposed.public != sources.public:
+            print("Review and commit AGENTS.md, then run --promote again to record the commit.")
+            return
+        state = installation_state(revision, proposed, rebuilt)
+        write_checkpoint(backup / STATE.name, state)
+        (backup / STATE.name).replace(STATE)
+        print("Promotion verified and checkpoint updated.")
+
+
+def save_source(path: Path, before: bytes, after: bytes, backup: Path) -> None:
+    """Swap approved bytes into a source path and keep its previous bytes in the private backup.
+
+    Stop if the displaced file differs from the preview. Never copy private text into the checkout.
+    """
+    # Stage outside Git and retain the original inode for late editor saves.
+    pending = backup / path.name
+    # Preserve the public file's permissions while keeping preferences owner-only.
+    pending.touch(mode=0o600, exist_ok=False)
+    pending.write_bytes(after)
+    if path != PRIVATE:
+        pending.chmod(stat.S_IMODE(path.stat().st_mode))
+    exchange_rules(pending, path)
+    if pending.read_bytes() != before:
+        sys.exit(f"Concurrent edit retained at {pending}. Inspect sources before continuing.")
+
+
+def installation_state(revision: str, sources: Sources, contents: bytes) -> dict[str, str]:
+    """Record a UTC checkpoint for the committed revision, source bytes and generated contents."""
+    # Git retains the public source. Store private bytes only in local metadata.
+    state = fingerprints(revision, sources.public, sources.private, contents)
+    state["private_snapshot"] = b64encode(sources.private).decode("ascii")
+    state["installed_at"] = datetime.now(timezone.utc).isoformat()
+    return state
+
+
+def write_checkpoint(path: Path, state: dict[str, str]) -> None:
+    """Stage checkpoint metadata at a new private path. Fail if it already exists."""
+    path.touch(mode=0o600, exist_ok=False)
+    path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
 
 
 def private_rules() -> bytes:
@@ -131,7 +331,7 @@ def verified_checkpoint(files: dict[Path, bytes], expected: bytes) -> dict[str, 
         sys.exit(f"{RULES} is missing. See README.md for recovery.")
     actual_hash = sha256(files[RULES]).hexdigest()
     if actual_hash != state["generated_sha256"]:
-        sys.exit(f"{RULES} changed since installation. See README.md for recovery.")
+        sys.exit(f"{RULES} changed since installation. Preview with --promote --dry-run or see README.md for recovery.")
     return state
 
 
@@ -142,6 +342,7 @@ def checkpoint_fields(raw: bytes) -> dict[str, str]:
         state = json.loads(raw.decode("utf-8"))
         if not isinstance(state, dict):
             raise ValueError
+        state.pop("private_snapshot", None)
         installed = datetime.fromisoformat(state.pop("installed_at"))
         if installed.tzinfo != timezone.utc:
             raise ValueError
@@ -200,15 +401,22 @@ def install_rules(contents: bytes, state: dict[str, str], previous: dict[Path, b
     """
     # Serialize the final comparison and both writes across all local checkouts.
     RULES.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with installation_lock():
+        if local_files() != previous:
+            sys.exit("Installation files changed during setup. Inspect them and retry.")
+        publish_rules(contents, state, previous.get(RULES))
+
+
+@contextmanager
+def installation_lock() -> Iterator[None]:
+    """Hold the per-user writer lock until exit. Reject overlapping writers without waiting."""
     directory = os.open(RULES.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         try:
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             sys.exit("Another installer is writing rules. Retry after it finishes.")
-        if local_files() != previous:
-            sys.exit("Installation files changed during setup. Inspect them and retry.")
-        publish_rules(contents, state, previous.get(RULES))
+        yield
     finally:
         os.close(directory)
 
@@ -224,14 +432,13 @@ def publish_rules(contents: bytes, state: dict[str, str], previous: Optional[byt
     checkpoint = directory / STATE.name
     pending.touch(mode=0o600)
     pending.write_bytes(contents)
-    checkpoint.touch(mode=0o600)
-    checkpoint.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    write_checkpoint(checkpoint, state)
 
     # A new file must never replace one created after the final comparison.
     if previous is None:
         os.link(pending, RULES)
     else:
-        exchange_rules(pending)
+        exchange_rules(pending, RULES)
         displaced_regular_file = not pending.is_symlink() and pending.is_file()
         unchanged = displaced_regular_file and pending.read_bytes() == previous
         if not unchanged:
@@ -251,15 +458,15 @@ def publish_rules(contents: bytes, state: dict[str, str], previous: Optional[byt
         print(f"Previous rules saved at {pending}")
 
 
-def exchange_rules(pending: Path) -> None:
-    """Atomically swap staged and installed rules, leaving the displaced file at pending.
+def exchange_rules(pending: Path, target: Path) -> None:
+    """Atomically swap pending and target files, leaving the displaced file at pending.
 
     Raise OSError without replacing the rules if the platform or filesystem cannot swap.
     """
     # Python's replace discards the old directory entry. Use the native swap operation.
     libc = ctypes.CDLL(None, use_errno=True)
     source = os.fsencode(pending)
-    destination = os.fsencode(RULES)
+    destination = os.fsencode(target)
     if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
         # macOS sys/stdio.h defines the swap flag for renamex_np.
         RENAME_SWAP = 0x00000002
@@ -275,7 +482,7 @@ def exchange_rules(pending: Path) -> None:
     # Surface the filesystem's actual error instead of falling back to a destructive rename.
     if result != 0:
         error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error), RULES)
+        raise OSError(error, os.strerror(error), target)
 
 
 def git(*arguments: str) -> bytes:
@@ -290,5 +497,5 @@ def git(*arguments: str) -> bytes:
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, subprocess.CalledProcessError) as error:
+    except (OSError, UnicodeError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))

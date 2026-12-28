@@ -52,14 +52,15 @@ class InstallationTests(unittest.TestCase):
         """Run the supplied Git arguments in the temporary home and fail on errors."""
         subprocess.run(["git", *arguments], cwd=self.home, env=self.environment, check=True)
 
-    def install(self, *options: str, succeeds: bool = True) -> None:
-        """Run the CLI with optional flags and expect success unless succeeds is false."""
+    def install(self, *options: str, succeeds: bool = True, answer: str = "") -> str:
+        """Run CLI options with stdin answer (default EOF), check expected success and return stdout."""
         # Include diagnostics on unexpected exits without relying on their wording.
         result = subprocess.run(
             [sys.executable, "-B", str(self.checkout / "install.py"), *options],
-            cwd=self.home, env=self.environment, capture_output=True, text=True,
+            cwd=self.home, env=self.environment, capture_output=True, text=True, input=answer,
         )
         self.assertEqual(result.returncode == 0, succeeds, f"{options}: {result.stdout}{result.stderr}")
+        return result.stdout
 
     def test_check_reports_source_changes_without_rewriting_installed_files(self) -> None:
         """A private edit is pending until installed and remains separate from public rules."""
@@ -222,3 +223,83 @@ install.main()
         self.assertEqual(self.rules.read_bytes(), b"Check regressions.\n\nUse local tools.",
                          "The old handle must not change the new rules")
         self.install("--check")
+
+    def test_mixed_promotion_previews_both_sources_and_requires_explicit_approval(self) -> None:
+        """Only approved public edits enter the working tree, unstaged and without private data."""
+        self.private.write_text("# Private\nUse local tools.\n")
+        self.install()
+        public = self.checkout / "AGENTS.md"
+        edited = "Check browser regressions.\n\n# Private\nUse offline tools.\n"
+        self.rules.write_text(edited)
+        files = (public, self.private, self.rules, self.state)
+        original = {path: path.read_bytes() for path in files}
+
+        # Neither preview nor a generic confirmation authorizes a source change.
+        preview = self.install("--promote", "--dry-run")
+        self.assertIn("+Check browser regressions.", preview, "Show the proposed shared addition")
+        self.assertIn("+Use offline tools.", preview, "Show the proposed private addition")
+        self.assertEqual({path: path.read_bytes() for path in files}, original, "Preview must be read-only")
+        self.install("--promote", answer="yes\n", succeeds=False)
+        self.assertEqual({path: path.read_bytes() for path in files}, original, "Reject generic approval")
+
+        # Inspect the actual Git state as well as each resulting file.
+        self.install("--promote", answer="promote\n")
+        status = subprocess.check_output(
+            ["git", "status", "--porcelain"], cwd=self.checkout, env=self.environment, text=True,
+        )
+        self.assertEqual(status, " M AGENTS.md\n", "Only unstaged public instructions belong in Git")
+        self.assertEqual(public.read_text(), "Check browser regressions.\n", "Keep private edits outside Git")
+        self.assertEqual(self.private.read_text(), "# Private\nUse offline tools.\n", "Save private changes")
+        self.assertEqual(self.rules.read_text(), edited, "Preserve the active file exactly")
+
+        # Record the new revision only after the user commits the public source.
+        self.git("-C", str(self.checkout), "-c", "user.name=Tester",
+                 "-c", "user.email=test@example.org", "commit", "-qm", "Check browsers", "--", "AGENTS.md")
+        self.install("--promote", answer="promote\n")
+        self.install("--check")
+
+    def test_private_promotion_leaves_public_rules_unchanged_and_checkpoint_current(self) -> None:
+        """A private-only change can be checked immediately without a Git commit."""
+        self.private.write_text("# Private\nUse local tools.\n")
+        self.install()
+        self.rules.write_text("Check regressions.\n\n# Private\nUse offline tools.\n")
+
+        self.install("--promote", answer="promote\n")
+
+        self.assertEqual(self.private.read_text(), "# Private\nUse offline tools.\n", "Save the preference")
+        self.install("--check")
+
+    def test_promotion_preserves_sources_when_ownership_or_baseline_is_uncertain(self) -> None:
+        """Reject lost boundaries, concurrent preference changes and missing installation evidence."""
+        self.private.write_text("# Private\nUse local tools.\n")
+        self.install()
+        public = self.checkout / "AGENTS.md"
+        edited = "Check browser regressions.\n\n# Private\nUse offline tools.\n"
+
+        # Restore each scenario from the same known sources and installation.
+        checkpoint = self.state.read_bytes()
+        scenarios = {
+            "missing heading": edited.replace("# Private\n", ""),
+            "changed heading": edited.replace("# Private", "# Personal"),
+            "duplicate heading": edited + "\n# Private\n",
+            "private line in public rules": edited.replace("\n\n", "\nUse local tools.\n\n"),
+            "changed source": edited,
+            "missing checkpoint": edited,
+        }
+        for scenario, active in scenarios.items():
+            with self.subTest(scenario=scenario):
+                self.rules.write_text(active)
+                self.private.write_text("# Private\nUse local tools.\n")
+                self.state.write_bytes(checkpoint)
+                if scenario == "changed source":
+                    self.private.write_text("# Private\nKeep this edit.\n")
+                elif scenario == "missing checkpoint":
+                    self.state.unlink()
+
+                # Explicit approval cannot authorize changes with uncertain ownership.
+                files = (public, self.private, self.rules, self.state)
+                before = {path: path.read_bytes() for path in files if path.exists()}
+                self.install("--promote", answer="promote\n", succeeds=False)
+
+                after = {path: path.read_bytes() for path in files if path.exists()}
+                self.assertEqual(after, before, "A refused promotion must preserve all files")

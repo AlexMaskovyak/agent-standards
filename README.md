@@ -4,7 +4,7 @@
 
 ## Install on macOS or Linux
 
-Edit private preferences in `~/.agents/personal.md`. The installer combines them with committed public standards in `~/.agents/AGENTS.md`. Without private preferences it installs only public rules. Direct edits to the generated file block subsequent installs until you [recover your changes](#recover-your-changes).
+Edit private preferences in `~/.agents/personal.md`. The installer combines them with committed public standards in `~/.agents/AGENTS.md`. Without private preferences it installs only public rules. Direct edits to the generated file block subsequent installs until you [promote edits](#promote-edits-from-installed-rules) or [recover your changes](#recover-your-changes).
 
 With Git and Python 3.9 or later, run these commands once. If you already have a checkout, skip the clone and replace `$HOME/.agents/agent-standards` with its actual path in every command, including updates. For an older checkout, follow the [one-time upgrade](#one-time-upgrade) first.
 
@@ -54,6 +54,44 @@ python3 "$HOME/.agents/agent-standards/install.py"
 ```
 
 An older installation without a checkpoint must match the local sources exactly before the installer can adopt it. The checkpoint detects accidental edits. Anyone able to rewrite both files can also change the recorded hashes.
+
+## Promote edits from installed rules
+
+For example, if you edited a shared test rule and a private tool preference in `~/.agents/AGENTS.md`, preview both changes before reinstalling. The installer reads the previous public rules from the recorded Git commit. New checkpoints also contain a recoverable, **unencrypted** copy of the private preferences. Keep the checkpoint, backups and terminal output private.
+
+1. Start in the clean checkout used for installation. You need the previous commit, a checkpoint and the edited active file. Close editors before applying. Run this read-only preview locally. It shows separate diffs and does not fetch, write or prompt.
+
+   ```sh
+   python3 install.py --promote --dry-run
+   ```
+
+2. Check every public addition for private information. The first line of the previously installed private file marks the start of private rules. Keep that line unique and leave the blank separator intact. Without an installed private file, **all edits are proposed as public**. Cancel if the split is wrong. Move private edits into the private section or use [manual recovery](#recover-your-changes). The installer cannot identify secrets by meaning.
+
+3. For public changes, switch to a new branch first. This example creates a local branch. Choose a different name if it already exists.
+
+   ```sh
+   git switch -c promote-agent-rules
+   ```
+
+4. Run the following command. It repeats the preview and writes only after you type `promote`. Any other answer cancels. The installer preserves the active file and verifies that the resulting sources reproduce its exact bytes. Private-only changes update the checkpoint immediately.
+
+   ```sh
+   python3 install.py --promote
+   ```
+
+5. If public rules changed, review the unstaged diff. Once satisfied, commit only the shared file and run promotion again to record the committed revision. Confirm the preview again. Nothing is pushed automatically. Use your normal PR workflow for publication.
+
+   ```sh
+   git diff -- AGENTS.md
+   git commit -m "Promote shared agent instructions" -- AGENTS.md
+   python3 install.py --promote
+   ```
+
+6. Run `python3 install.py --check`. Expect `Current`. Until the public commit is recorded, the checkout or checkpoint will still show pending changes.
+
+If a source changed independently, the private boundary is ambiguous, or the previous commit is unavailable, stop and reconcile manually. Older checkpoints without private snapshots require the original preferences to match their recorded hash. For missing checkpoints, follow [recovery](#recover-your-changes) before installing.
+
+Promotion requires regular source files and atomic exchange on the same filesystem as `~/.agents`. Each changed file is saved separately. If interrupted, keep the printed private recovery directory, inspect both sources and compare them with the unchanged active file. Recover wanted edits before retrying. As with [open editor saves](#recover-saves-from-an-open-editor), remove backups manually only after closing writers and verifying the result.
 
 ## One-time upgrade
 
