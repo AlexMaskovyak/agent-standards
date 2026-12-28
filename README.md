@@ -4,7 +4,7 @@
 
 ## Install on macOS or Linux
 
-Each install replaces `~/.agents/AGENTS.md`. Move any instructions you want to keep into `~/.agents/personal.md` before the first install. Without that file, the installer writes only the repository rules.
+Edit private preferences in `~/.agents/personal.md`. The installer combines them with committed public standards in `~/.agents/AGENTS.md`. Without private preferences it installs only public rules. Direct edits to the generated file block subsequent installs until you [recover your changes](#recover-your-changes).
 
 With Git and Python 3.9 or later, run these commands once. If you already have a checkout, skip the clone and replace `$HOME/.agents/agent-standards` with its actual path in every command, including updates. If it predates the installer, first run `git -C "$HOME/.agents/agent-standards" pull --ff-only origin main` on a clean `main` branch.
 
@@ -39,6 +39,22 @@ ls -l "$HOME/.t3/codex-shared/AGENTS.md"
 ls -l "$HOME"/.t3/userdata/providers/antigravity/*/config/GEMINI.md
 ```
 
+## Check installed rules
+
+For example, after changing `personal.md`, run this read-only check. It compares your installed file with the last successful installation and checks whether local sources have changed. It never fetches updates.
+
+```sh
+python3 "$HOME/.agents/agent-standards/install.py" --check
+```
+
+`Current` and exit code zero mean the installation matches local sources. A nonzero exit explains what needs attention. For changed sources or a matching installation without a checkpoint, run the install command below. It writes the rules and a private `~/.agents/install-state.json` containing the Git revision, UTC time and SHA-256 hashes of the public, private and generated files. Absent preferences use the hash of empty input.
+
+```sh
+python3 "$HOME/.agents/agent-standards/install.py"
+```
+
+An older installation without a checkpoint must match the local sources exactly before the installer can adopt it. The checkpoint detects accidental edits. Anyone able to rewrite both files can also change the recorded hashes.
+
 ## Apply updates
 
 GitHub merges do not update your machine automatically. Run this command from any directory to fetch and install the latest `origin/main` from a clean local `main` branch.
@@ -49,4 +65,37 @@ python3 "$HOME/.agents/agent-standards/install.py" --update
 
 A successful install prints the commit and destination. Start a fresh session and ask which rules govern a rename. The reviewer should flag unnecessary refactors while enforcing standards on all changed work.
 
-If installation fails, the previous rules remain active. Check the error and run `git -C "$HOME/.agents/agent-standards" status -sb`. Preserve local changes and resolve any divergent history before retrying.
+For checkout errors, inspect `git -C "$HOME/.agents/agent-standards" status -sb` and preserve local work before retrying. The installer checks for direct edits before fetching. A successful update can advance the checkout even if a later file write fails.
+
+## Recover your changes
+
+If the installer reports changed output or an invalid checkpoint, preserve the files first. The rules and checkpoint are replaced separately. An interruption between replacements can also cause a mismatch.
+
+1. From a clean checkout, run these commands in one shell. They create a private backup and show how the installed file differs from the current sources. Keep the output private. A difference makes `diff` exit with code 1. Stop on any other error.
+
+   ```sh
+   cd "$HOME/.agents"
+   backup=$(mktemp -d "$HOME/.agents/recovery.XXXXXXXX")
+   cp AGENTS.md "$backup/"
+   if test -f install-state.json; then cp install-state.json "$backup/"; fi
+   git -C agent-standards show HEAD:AGENTS.md > "$backup/expected.md"
+   if test -f personal.md; then
+     printf '\n' >> "$backup/expected.md"
+     cat personal.md >> "$backup/expected.md"
+   fi
+   diff -u "$backup/expected.md" AGENTS.md
+   ```
+
+2. Review the differences. Save any private instructions you want to keep in `personal.md`. Keep shared changes in Git. Confirm the backup contains your original instructions before continuing. If the installed file is missing, recover it from a trusted backup before proceeding.
+3. Once you have reconciled the sources, use the same shell to move the old files aside and rebuild. This temporarily removes the active file. If installation fails, restore it with `cp "$backup/AGENTS.md" AGENTS.md` and inspect the error.
+
+   ```sh
+   if test -f install-state.json; then mv install-state.json "$backup/old-state.json"; fi
+   mv AGENTS.md "$backup/old-rules.md" &&
+     python3 agent-standards/install.py &&
+     python3 agent-standards/install.py --check
+   ```
+
+## Test the installer
+
+From the repository root run `python3 -B -m unittest -v`. Tests use temporary homes and local Git repositories. They leave your installed rules unchanged.

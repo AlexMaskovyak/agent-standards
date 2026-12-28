@@ -2,6 +2,10 @@
 """Install committed agent rules and optional private instructions for the current user."""
 
 import argparse
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -9,40 +13,58 @@ from pathlib import Path
 
 CHECKOUT = Path(__file__).resolve().parent
 RULES = Path.home() / ".agents" / "AGENTS.md"
+STATE = RULES.with_name("install-state.json")
 PRIVATE = RULES.with_name("personal.md")
 
 
 def main() -> None:
-    """Install clean HEAD by default. Exit unsuccessfully on invalid input or Git or file errors."""
-    # Validate local inputs before advancing the checkout.
-    update_requested = parse_update_request()
-    changes = git("status", "--porcelain", "--untracked-files=all")
-    if changes:
+    """Check local rules or install a clean revision. Stop before updating if edits could be lost."""
+    # Compare the installed file with the previous output before changing the checkout.
+    options = parse_options()
+    if git("--no-optional-locks", "status", "--porcelain", "--untracked-files=all"):
         sys.exit("Preserve local changes and retry from a clean checkout.")
-    if RULES.is_symlink():
-        sys.exit(f"Refusing to replace a link at {RULES}.")
     preferences = private_rules()
-    if update_requested:
-        update_main()
-
-    # Report the exact commit used for the installation.
     revision = commit_id("HEAD")
-    standards = git("show", f"{revision}:AGENTS.md")
-    if not standards.strip():
-        sys.exit("The selected revision contains empty rules.")
-    install_rules(standards, preferences)
+    standards = public_rules(revision)
+    contents = combined_rules(standards, preferences)
+    previous = local_files()
+    checkpoint = verified_checkpoint(previous, contents)
+
+    # A check always uses local inputs and never initializes a missing checkpoint.
+    if options.check:
+        expected = fingerprints(revision, standards, preferences, contents)
+        if not checkpoint:
+            sys.exit("No checkpoint. Run install.py to initialize it.")
+        if checkpoint != expected:
+            sys.exit("Local sources changed. Run install.py to install them.")
+        print(f"Current at {revision}: {RULES}")
+        return
+
+    # Refresh the public source only after validating the old installation.
+    if options.update:
+        update_main()
+        revision = commit_id("HEAD")
+        standards = public_rules(revision)
+        contents = combined_rules(standards, preferences)
+
+    # Bind the checkpoint to exactly the bytes being installed.
+    state = fingerprints(revision, standards, preferences, contents)
+    state["installed_at"] = datetime.now(timezone.utc).isoformat()
+    install_rules(contents, state, previous)
     print(f"Installed {revision} at {RULES}")
 
 
-def parse_update_request() -> bool:
-    """Return True for one --update flag or False for no arguments. Reject extra arguments before Git runs."""
-    # Repeating a flag is an error because the command accepts only one option.
+def parse_options() -> argparse.Namespace:
+    """Return local install defaults or one explicit mode. Reject repeated or conflicting flags."""
+    # Checking must never fetch or advance the checkout.
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--update", action="count", default=0, help="First advance clean main to origin/main.")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--update", action="count", default=0, help="Advance clean main and install.")
+    modes.add_argument("--check", action="count", default=0, help="Check local files without writing or fetching.")
     options = parser.parse_args()
-    if options.update > 1:
-        parser.error("Specify --update only once.")
-    return bool(options.update)
+    if max(options.update, options.check) > 1:
+        parser.error("Specify each option only once.")
+    return options
 
 
 def private_rules() -> bytes:
@@ -57,6 +79,90 @@ def private_rules() -> bytes:
     if not preferences.strip():
         sys.exit(f"Expected nonempty rules in {PRIVATE}.")
     return preferences
+
+
+def public_rules(revision: str) -> bytes:
+    """Return the committed standards at a full Git revision. Reject empty rules."""
+    # Never install working tree edits.
+    standards = git("show", f"{revision}:AGENTS.md")
+    if not standards.strip():
+        sys.exit("The selected revision contains empty rules.")
+    return standards
+
+
+def combined_rules(standards: bytes, preferences: bytes) -> bytes:
+    """Append nonempty private preferences to public standards with a blank line between them."""
+    return standards + b"\n" + preferences if preferences else standards
+
+
+def local_files() -> dict[Path, bytes]:
+    """Read existing output and checkpoint bytes by path. Refuse links and special files."""
+    # Missing paths are distinct from empty files.
+    files = {}
+    for path in (RULES, STATE):
+        if path.is_symlink():
+            sys.exit(f"Refusing to replace a link at {path}.")
+        if path.exists():
+            if not path.is_file():
+                sys.exit(f"Expected a regular file at {path}.")
+            files[path] = path.read_bytes()
+    return files
+
+
+def verified_checkpoint(files: dict[Path, bytes], expected: bytes) -> dict[str, str]:
+    """Return saved fingerprints or an empty mapping for a new or matching legacy install.
+
+    Compare local files by path with the previous output. Use expected local source
+    bytes only when no checkpoint exists. Refuse unexplained differences.
+    """
+    # A legacy installation must match before an update can advance main.
+    if STATE not in files:
+        if files.get(RULES, expected) != expected:
+            sys.exit(f"Untracked edits in {RULES}. See README.md for recovery.")
+        return {}
+
+    # Compare with the last install even when the current sources differ.
+    state = checkpoint_fields(files[STATE])
+    if RULES not in files:
+        sys.exit(f"{RULES} is missing. See README.md for recovery.")
+    actual_hash = sha256(files[RULES]).hexdigest()
+    if actual_hash != state["generated_sha256"]:
+        sys.exit(f"{RULES} changed since installation. See README.md for recovery.")
+    return state
+
+
+def checkpoint_fields(raw: bytes) -> dict[str, str]:
+    """Validate private JSON bytes and return revision and hashes. Exit on invalid metadata."""
+    # Treat damaged metadata as a recovery case, never as a first install.
+    try:
+        state = json.loads(raw.decode("utf-8"))
+        if not isinstance(state, dict):
+            raise ValueError
+        installed = datetime.fromisoformat(state.pop("installed_at"))
+        if installed.tzinfo != timezone.utc:
+            raise ValueError
+        # Git repositories can use SHA-1 or SHA-256 object IDs.
+        revision = re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", state["revision"])
+        if not revision:
+            raise ValueError
+        hashes = ("public_sha256", "personal_sha256", "generated_sha256")
+        valid_hashes = (re.fullmatch(r"[0-9a-f]{64}", state[key]) for key in hashes)
+        if not all(valid_hashes):
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        sys.exit(f"Invalid checkpoint at {STATE}. See README.md for recovery.")
+
+    return state
+
+
+def fingerprints(revision: str, standards: bytes, preferences: bytes, contents: bytes) -> dict[str, str]:
+    """Identify the Git revision, public bytes, private bytes (empty if absent) and combined output."""
+    return {
+        "revision": revision,
+        "public_sha256": sha256(standards).hexdigest(),
+        "personal_sha256": sha256(preferences).hexdigest(),
+        "generated_sha256": sha256(contents).hexdigest(),
+    }
 
 
 def update_main() -> None:
@@ -83,25 +189,29 @@ def commit_id(reference: str) -> str:
     return identifier.strip().decode("ascii")
 
 
-def install_rules(standards: bytes, preferences: bytes) -> None:
-    """Replace the shared file atomically. A write failure leaves the previous file in place.
+def install_rules(contents: bytes, state: dict[str, str], previous: dict[Path, bytes]) -> None:
+    """Install combined bytes and timestamped fingerprints if local files still match previous bytes.
 
-    Args:
-        standards: Nonempty AGENTS.md bytes from the selected commit.
-        preferences: Private file bytes, empty for a public-only installation.
+    Stage both files before replacement. An interrupted second rename requires recovery.
     """
-    # Separate the two Markdown sources with a blank line.
-    contents = standards
-    if preferences:
-        contents += b"\n" + preferences
-
-    # Stage beside the destination for a single rename on the same filesystem.
+    # Keep both files private and on the destination filesystem.
     RULES.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(dir=RULES.parent) as directory:
         pending = Path(directory) / RULES.name
+        checkpoint = Path(directory) / STATE.name
         pending.touch(mode=0o600)
         pending.write_bytes(contents)
+        checkpoint.touch(mode=0o600)
+        checkpoint.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+        # Catch edits made during a slow fetch before replacing either file.
+        if local_files() != previous:
+            sys.exit("Installation files changed during setup. Inspect them and retry.")
         pending.replace(RULES)
+        try:
+            checkpoint.replace(STATE)
+        except OSError as error:
+            sys.exit(f"Rules installed but checkpoint failed: {error}. See README.md for recovery.")
 
 
 def git(*arguments: str) -> bytes:
