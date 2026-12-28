@@ -15,11 +15,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-# Native flags from macOS sys/stdio.h and Linux fcntl.h.
-RENAME_SWAP = 0x00000002
-RENAME_EXCHANGE = 2
-AT_FDCWD = -100
-
 CHECKOUT = Path(__file__).resolve().parent
 RULES = Path.home() / ".agents" / "AGENTS.md"
 STATE = RULES.with_name("install-state.json")
@@ -266,8 +261,13 @@ def exchange_rules(pending: Path) -> None:
     source = os.fsencode(pending)
     destination = os.fsencode(RULES)
     if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        # macOS sys/stdio.h defines the swap flag for renamex_np.
+        RENAME_SWAP = 0x00000002
         result = libc.renamex_np(source, destination, RENAME_SWAP)
     elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        # Linux fcntl.h defines the directory descriptor and exchange flag.
+        AT_FDCWD = -100
+        RENAME_EXCHANGE = 2
         result = libc.renameat2(AT_FDCWD, source, AT_FDCWD, destination, RENAME_EXCHANGE)
     else:
         raise OSError("Atomic file exchange is unavailable. Installed rules were preserved.")
