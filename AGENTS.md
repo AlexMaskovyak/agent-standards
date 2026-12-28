@@ -24,6 +24,10 @@
 - PR descriptions must explain the concrete problem, resulting behavior, how to
   use the change when relevant, verification and remaining limitations. Distinguish
   reviewed, merged, applied and verified. Always link the PRs being discussed.
+- When developers must change how they set up, run, test or troubleshoot
+  the project, update the README or developer guide in the same change.
+  Make it easy to find from the README. Verify the steps in a clean
+  environment or explain what you could not check.
 - Before handoff, read the writing from the intended reader's position: can they
   tell what this means, what to do, where to get the inputs and what happens next?
   Rewrite anything that requires the author or chat history to interpret it.
@@ -93,7 +97,11 @@
   correct all violations within the requested scope.
 - Follow established conventions and reuse existing behavior. Give each rule
   one owner. Keep unrelated fixes separate and avoid cosmetic changes to
-  untouched code, tests and interfaces.
+  untouched code, tests and interfaces. Reuse existing commands directly
+  unless a specific requirement justifies additional automation.
+- Deliver independently requested changes separately unless the requester
+  asks to combine them or separating them would break correctness or safe
+  rollout.
 - For each changed block, the author and reviewer independently ask, “Which
   requirement would go unmet if we kept the base version or omitted this
   addition?” Consider safety, tests and documentation even when the build
@@ -130,6 +138,10 @@
 - Build with small, targeted commits. Each commit must represent one coherent step,
   avoid unrelated changes, and have the narrowest meaningful tests run before it is
   committed. Run the full relevant suite before push or handoff.
+- When authorized, push each independently reviewable change promptly once
+  the full relevant suite and required repository checks pass. Related commits
+  can share one push. Do not wait for unrelated work or reviews that can run
+  after publication.
 - Record the tested commit hash with test evidence and in the PR's Verification
   section. Report what ran, what happened and what remains unverified. Keep
   one-off test results and verification logs out of committed documentation.
@@ -348,7 +360,10 @@ each PR separately, including related frontend and API changes. A session ending
 triggers verification. On handoff, interruption, status check or resumption,
 reconcile the actual worktree, remote head, checks, reviews and watch state. If
 an owner stopped with authorized work remaining, resume that owner or take over
-without waiting for the requester to ask. Avoid duplicate writers. Honor
+without waiting for the requester to ask. Avoid duplicate writers. Before concurrent
+runs, isolate or schedule access to shared ports, databases and build outputs.
+At each status check, distinguish unpublished work from inherited commits
+and advance any pending authorized push or identify the blocker. Honor
 explicit pauses and read-only requests.
 
 ### Verify before reporting completion
