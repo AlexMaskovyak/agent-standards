@@ -133,13 +133,32 @@
   If the update breaks escaping and no test catches it, add a regression test
   for the affected output.
 
+## Avoid redundant verification
+
+- Before scheduling tests, inspect the repository’s Git hooks and continuous
+  integration (CI) workflows. Check which suites run for the target branch,
+  changed files and event. Start with focused regression tests for the
+  affected behavior.
+- Count mandatory checks toward full verification. For example, if the
+  pre-push hook runs the full browser suite, run the affected cases during
+  development and let the hook run the suite. Never bypass a required check.
+- Verify results against the revision, environment and behavior they cover.
+  Run missing checks directly when automation cannot cover them, including
+  when handing off without a push. Report pending, skipped or blocked checks.
+- Independent reviewers inspect coverage and results and test uncovered risks.
+  Independence alone does not require a second full run. Before repeating an
+  expensive suite voluntarily, explain what it will establish, such as whether
+  two branches work together or whether a failure reproduces. Honor explicit
+  requests for separate runs and coordinate access to shared test resources.
+
 ## Reviewable implementation history
 
 - Build with small, targeted commits. Each commit must represent one coherent step,
   avoid unrelated changes, and have the narrowest meaningful tests run before it is
-  committed. Run the full relevant suite before push or handoff.
+  committed. Ensure the full relevant suite runs locally or through required
+  automation before reporting completion.
 - When authorized, push each independently reviewable change promptly once
-  the full relevant suite and required repository checks pass. Related commits
+  focused tests and any prerequisites for the push pass. Related commits
   can share one push. Do not wait for unrelated work or reviews that can run
   after publication.
 - Record the tested commit hash with test evidence and in the PR's Verification
@@ -330,9 +349,9 @@ asking for routine confirmation while an authorized next step remains.
 - Implement the requested change, inspect the diff, and address valid in-scope
   review findings. Explain any disagreement with evidence. Add regression
   coverage where appropriate.
-- Run relevant tests and exercise affected workflows end to end (E2E). Fix
-  in-scope failures and rerun verification. Report any skipped or blocked checks
-  and why.
+- Verify affected workflows end to end (E2E) as described in “Avoid redundant
+  verification”. Fix in-scope failures and rerun affected checks. Report any
+  skipped or blocked checks and why.
 - When authorized, commit and push only the intended changes to the working
   branch. Follow CI and review through completion. Investigate failures, fix
   those in scope, push updates, and repeat until required checks pass and
