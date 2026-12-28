@@ -6,7 +6,7 @@
 
 Edit private preferences in `~/.agents/personal.md`. The installer combines them with committed public standards in `~/.agents/AGENTS.md`. Without private preferences it installs only public rules. Direct edits to the generated file block subsequent installs until you [recover your changes](#recover-your-changes).
 
-With Git and Python 3.9 or later, run these commands once. If you already have a checkout, skip the clone and replace `$HOME/.agents/agent-standards` with its actual path in every command, including updates. If it predates the installer, first run `git -C "$HOME/.agents/agent-standards" pull --ff-only origin main` on a clean `main` branch.
+With Git and Python 3.9 or later, run these commands once. If you already have a checkout, skip the clone and replace `$HOME/.agents/agent-standards` with its actual path in every command, including updates. For an older checkout, follow the [one-time upgrade](#one-time-upgrade) first.
 
 ```sh
 git clone https://github.com/AlexMaskovyak/agent-standards.git "$HOME/.agents/agent-standards"
@@ -55,9 +55,20 @@ python3 "$HOME/.agents/agent-standards/install.py"
 
 An older installation without a checkpoint must match the local sources exactly before the installer can adopt it. The checkpoint detects accidental edits. Anyone able to rewrite both files can also change the recorded hashes.
 
+## One-time upgrade
+
+If your installer lacks `--check`, **do not run its `--update` command**. The old process can overwrite edits even after fetching the new code. From a clean local `main` branch, update the checkout through Git first. These commands change the checkout and then check the installed rules without replacing them.
+
+```sh
+git -C "$HOME/.agents/agent-standards" pull --ff-only origin main &&
+  python3 "$HOME/.agents/agent-standards/install.py" --check
+```
+
+If Git fails, preserve local changes and resolve the checkout issue first. If the check reports no checkpoint, run the [local install](#check-installed-rules). If the public rules changed since your last install, even an untouched older file can differ. [Review the differences](#recover-your-changes) before replacing it.
+
 ## Apply updates
 
-GitHub merges do not update your machine automatically. Run this command from any directory to fetch and install the latest `origin/main` from a clean local `main` branch.
+After the [one-time upgrade](#one-time-upgrade), use the checkpoint-aware installer for future updates. GitHub merges do not update your machine automatically. Run this command from any directory to fetch and install the latest `origin/main` from a clean local `main` branch.
 
 ```sh
 python3 "$HOME/.agents/agent-standards/install.py" --update
