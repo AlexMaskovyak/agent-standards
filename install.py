@@ -221,7 +221,7 @@ def install_rules(contents: bytes, state: dict[str, str], previous: dict[Path, b
 def publish_rules(contents: bytes, state: dict[str, str], previous: Optional[bytes]) -> None:
     """Publish combined bytes and checkpoint under lock. None means no prior rules.
 
-    Retain the private staging directory on failure so cleanup cannot erase a late edit.
+    Keep and report displaced rules so writes through existing handles remain recoverable.
     """
     # Stage on the destination filesystem. Keep the displaced file through checkpoint publication.
     directory = Path(tempfile.mkdtemp(prefix="install-", dir=RULES.parent))
@@ -247,8 +247,13 @@ def publish_rules(contents: bytes, state: dict[str, str], previous: Optional[byt
         checkpoint.replace(STATE)
     except OSError as error:
         sys.exit(f"Rules installed but checkpoint failed: {error}. See README.md for recovery.")
-    pending.unlink()
-    directory.rmdir()
+
+    # Only a first install has a disposable extra link to the new rules.
+    if previous is None:
+        pending.unlink()
+        directory.rmdir()
+    else:
+        print(f"Previous rules saved at {pending}")
 
 
 def exchange_rules(pending: Path) -> None:

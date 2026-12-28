@@ -196,3 +196,29 @@ install.main()
         self.assertNotEqual(result.returncode, 0, "A second installer must fail promptly")
         self.assertEqual(self.rules.read_bytes(), original_rules, "Keep the active rules")
         self.assertEqual(self.state.read_bytes(), original_state, "Keep the checkpoint")
+
+    def test_open_editor_save_after_install_survives_in_reported_backup(self) -> None:
+        """Preserve changes written through an old handle without altering the new rules."""
+        self.install()
+        self.private.write_text("Use local tools.")
+
+        # Simulate an editor that opened the old file and saved after the install finished.
+        with self.rules.open("ab") as editor:
+            result = subprocess.run(
+                [sys.executable, "-B", str(self.checkout / "install.py")], cwd=self.home,
+                env=self.environment, capture_output=True, text=True, check=True,
+            )
+            editor.write(b"Late edit")
+
+        # Follow the recovery instructions a user would see and verify the live installation.
+        prefix = "Previous rules saved at "
+        paths = [Path(line.removeprefix(prefix)) for line in result.stdout.splitlines()
+                 if line.startswith(prefix)]
+        self.assertEqual(len(paths), 1, "Report one recovery path for the previous rules")
+        backup = paths[0]
+        self.assertIn(self.directory, backup.parents, "Keep the recovery file in the private directory")
+        self.assertEqual(backup.read_bytes(), b"Check regressions.\nLate edit",
+                         "The recovery file must retain the late save")
+        self.assertEqual(self.rules.read_bytes(), b"Check regressions.\n\nUse local tools.",
+                         "The old handle must not change the new rules")
+        self.install("--check")

@@ -84,6 +84,20 @@ Only one installer can publish files at a time. If another installer holds the l
 
 If an editor saves directly to the generated file during replacement, the installer checks the displaced file before updating the checkpoint. On a conflict, the newly generated rules are active, the checkpoint stays unchanged and the error identifies the saved edit in a private `install-*` directory. Compare that saved file with the active rules and copy any preferences you want to keep into `personal.md` before following recovery below. Keep the saved file until you verify the result.
 
+### Recover saves from an open editor
+
+Every successful replacement prints `Previous rules saved at` followed by a private path under `~/.agents/install-*/AGENTS.md`. An editor that opened the old file before installation can still write to that path after installation succeeds. The first install creates no recovery copy when there is no existing file.
+
+Close editors and stop other writers that held the old file open. Compare the reported file with the active rules using the read-only `diff` command below. Paste the printed path when prompted. Exit code 1 means the files differ. Keep the file if the comparison fails.
+
+```sh
+printf 'Previous rules path: '
+IFS= read -r previous
+diff -u "$previous" "$HOME/.agents/AGENTS.md"
+```
+
+Keep these files private. Save any wanted edits in the appropriate source and verify the installed result. Only then can you remove the reviewed file and its empty directory. Cleanup is manual because a later install cannot tell whether an editor still has the old file open.
+
 ## Recover your changes
 
 If the installer reports changed output or an invalid checkpoint, preserve the files first. The rules and checkpoint are replaced separately. An interruption between replacements can also cause a mismatch.
