@@ -141,10 +141,7 @@ def installed_sources(raw: bytes, saved: dict[str, str], current: Sources) -> So
     """
     # Never infer the previous private text from a modified generated file.
     encoded = json.loads(raw).get("private_snapshot")
-    try:
-        private = current.private if encoded is None else b64decode(encoded, validate=True)
-    except (TypeError, ValueError):
-        sys.exit("Invalid private snapshot. See README.md for recovery.")
+    private = current.private if encoded is None else b64decode(encoded, validate=True)
     revision = saved["revision"]
     public = public_rules(revision)
     expected = fingerprints(revision, public, private, combined_rules(public, private))
@@ -187,10 +184,20 @@ def split_edits(active: bytes, original: Sources) -> Sources:
 def show_changes(label: str, before: bytes, after: bytes) -> None:
     """Print a local unified diff of the named UTF-8 source, including missing final newlines."""
     # Preserve line endings so a final newline edit is visible.
-    old = before.decode().splitlines(keepends=True)
-    new = after.decode().splitlines(keepends=True)
+    old = preview_lines(before)
+    new = preview_lines(after)
     for line in unified_diff(old, new, fromfile=label, tofile=label):
         print(line, end="" if line.endswith("\n") else "\n\\ No newline at end of file\n")
+
+
+def preview_lines(content: bytes) -> list[str]:
+    """Return UTF-8 lines with endings intact. Reject controls that could conceal proposed edits."""
+    # Allow ordinary Markdown whitespace but prevent terminal escape sequences and rewrites.
+    text = content.decode()
+    unsafe = (not char.isprintable() for char in text if char not in "\n\t")
+    if any(unsafe):
+        sys.exit("Preview requires printable UTF-8 with LF line endings. Review the files manually.")
+    return text.splitlines(keepends=True)
 
 
 def apply_promotion(revision: str, sources: Sources, proposed: Sources, files: dict[Path, bytes]) -> None:
@@ -342,7 +349,11 @@ def checkpoint_fields(raw: bytes) -> dict[str, str]:
         state = json.loads(raw.decode("utf-8"))
         if not isinstance(state, dict):
             raise ValueError
-        state.pop("private_snapshot", None)
+        # Validate new snapshots while retaining older hash-only checkpoints.
+        if "private_snapshot" in state:
+            snapshot = b64decode(state.pop("private_snapshot"), validate=True)
+            if sha256(snapshot).hexdigest() != state["personal_sha256"]:
+                raise ValueError
         installed = datetime.fromisoformat(state.pop("installed_at"))
         if installed.tzinfo != timezone.utc:
             raise ValueError

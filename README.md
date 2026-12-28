@@ -57,7 +57,7 @@ An older installation without a checkpoint must match the local sources exactly 
 
 ## Promote edits from installed rules
 
-For example, if you edited a shared test rule and a private tool preference in `~/.agents/AGENTS.md`, preview both changes before reinstalling. The installer reads the previous public rules from the recorded Git commit. New checkpoints also contain a recoverable, **unencrypted** copy of the private preferences. Keep the checkpoint, backups and terminal output private.
+For example, if you edited a shared test rule and a private tool preference in `~/.agents/AGENTS.md`, preview both changes before reinstalling. The installer reads the previous public rules from the recorded Git commit. New checkpoints also contain a recoverable, **unencrypted** copy of the private preferences. Keep the checkpoint, backups and terminal output private. Preview requires printable UTF-8 with LF line endings and allows tabs. Review other content manually.
 
 1. Start in the clean checkout used for installation. You need the previous commit, a checkpoint and the edited active file. Close editors before applying. Run this read-only preview locally. It shows separate diffs and does not fetch, write or prompt.
 

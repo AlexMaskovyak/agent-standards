@@ -303,3 +303,37 @@ install.main()
 
                 after = {path: path.read_bytes() for path in files if path.exists()}
                 self.assertEqual(after, before, "A refused promotion must preserve all files")
+
+    def test_check_rejects_damaged_private_snapshot_with_unchanged_sources(self) -> None:
+        """A matching installed file cannot hide a corrupted recovery snapshot."""
+        self.private.write_text("# Private\nUse local tools.\n")
+        self.install()
+
+        # Damage only the snapshot. Every stored file hash still matches.
+        state = json.loads(self.state.read_bytes())
+        state["private_snapshot"] = "!invalid base64!"
+        damaged = json.dumps(state).encode()
+        self.state.write_bytes(damaged)
+
+        self.install("--check", succeeds=False)
+        self.assertEqual(self.state.read_bytes(), damaged, "Check must preserve evidence of damage")
+
+    def test_promotion_rejects_terminal_controls_before_displaying_public_edits(self) -> None:
+        """Refuse text that can erase or overwrite the approval preview even with approval supplied."""
+        self.install()
+        public = self.checkout / "AGENTS.md"
+        original = public.read_bytes()
+
+        # Capture raw bytes because text-mode output normalizes carriage returns.
+        for control in (b"\x1b[2J", b"\r"):
+            with self.subTest(control=control):
+                public.write_bytes(original)
+                self.rules.write_bytes(original + b"New rule" + control + b"masked text\n")
+                result = subprocess.run(
+                    [sys.executable, "-B", str(self.checkout / "install.py"), "--promote"],
+                    cwd=self.home, env=self.environment, capture_output=True, input=b"promote\n",
+                )
+
+                self.assertNotEqual(result.returncode, 0, "Refuse an obscured public diff")
+                self.assertNotIn(control, result.stdout + result.stderr, "Never render the control bytes")
+                self.assertEqual(public.read_bytes(), original, "Leave public instructions unchanged")
