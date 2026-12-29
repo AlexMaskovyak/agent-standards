@@ -42,6 +42,11 @@
   work is complete, including what must be absent. Use those requirements to
   judge the design and the finished result. Scale the checks to the scope and
   consequences. A small change may need only a focused check.
+- Before making any recommendation, compare the evidence with each requirement
+  that determines whether the option is suitable. If an option fails a requirement
+  under relevant conditions, lead with that finding and rule it out. If the evidence
+  leaves a deciding requirement unverified, lead with what is unknown and make any
+  recommendation conditional.
 - Trace the affected behavior from its source through the places that use it,
   including unchanged code, data, configuration and instructions. Check both
   new and existing cases where relevant. Keep the investigation focused on the
