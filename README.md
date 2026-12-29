@@ -2,9 +2,23 @@
 
 [Read the engineering standards](AGENTS.md) for writing code, designing tests and reviewing changes across projects and coding assistants.
 
+[Try promotion safely](#try-promotion-safely) in a disposable installation before changing your active instructions.
+
+## Command guide
+
+Run these commands from the checkout root. Preview local edits before installing updates.
+
+| Command | Effect |
+| --- | --- |
+| `python3 install.py --check` | Read local files and report differences without fetching or writing. |
+| `python3 install.py --promote --dry-run` | Preview public and private edits without writing. |
+| `python3 install.py --promote` | Apply approved edits to their sources or record a completed public commit. |
+| `python3 install.py` | Install committed rules and private preferences locally. |
+| `python3 install.py --update` | Fetch and install upstream rules. Read [One-time upgrade](#one-time-upgrade) first. |
+
 ## Install on macOS or Linux
 
-Edit private preferences in `~/.agents/personal.md`. The installer combines them with committed public standards in `~/.agents/AGENTS.md`. Without private preferences it installs only public rules. Direct edits to the generated file block subsequent installs until you [recover your changes](#recover-your-changes).
+Edit private preferences in `~/.agents/personal.md`. The installer combines them with committed public standards in `~/.agents/AGENTS.md`. Without private preferences it installs only public rules. Direct edits to the generated file block subsequent installs until you [promote edits](#promote-edits-from-installed-rules) or [recover your changes](#recover-your-changes).
 
 With Git and Python 3.9 or later, run these commands once. If you already have a checkout, skip the clone and replace `$HOME/.agents/agent-standards` with its actual path in every command, including updates. For an older checkout, follow the [one-time upgrade](#one-time-upgrade) first.
 
@@ -54,6 +68,44 @@ python3 "$HOME/.agents/agent-standards/install.py"
 ```
 
 An older installation without a checkpoint must match the local sources exactly before the installer can adopt it. The checkpoint detects accidental edits. Anyone able to rewrite both files can also change the recorded hashes.
+
+## Promote edits from installed rules
+
+For example, if you edited a shared test rule and a private tool preference in `~/.agents/AGENTS.md`, preview both changes before reinstalling. The installer reads the previous public rules from the recorded Git commit. New checkpoints also contain a recoverable, **unencrypted** copy of the private preferences. Keep the checkpoint, backups and terminal output private. Preview requires printable UTF-8 with LF line endings and allows tabs. Review other content manually.
+
+1. Start in the clean checkout used for installation. You need the previous commit, a checkpoint and the edited active file. Close editors before applying. Run this read-only preview locally. It shows separate diffs and does not fetch, write or prompt.
+
+   ```sh
+   python3 install.py --promote --dry-run
+   ```
+
+2. Check every public addition for private information. The first line of the previously installed private file marks the start of private rules. Keep that line unique and leave the blank separator intact. Without an installed private file, **all edits are proposed as public**. Cancel if the split is wrong. Move private edits into the private section or use [manual recovery](#recover-your-changes). The installer cannot identify secrets by meaning.
+
+3. For public changes, switch to a new branch first. This example creates a local branch. Choose a different name if it already exists.
+
+   ```sh
+   git switch -c promote-agent-rules
+   ```
+
+4. Run the following command. It repeats the preview and writes only after you type `promote`. Any other answer cancels. The installer preserves the active file and verifies that the resulting sources reproduce its exact bytes. Private-only changes update the checkpoint immediately.
+
+   ```sh
+   python3 install.py --promote
+   ```
+
+5. If public rules changed, review the unstaged diff. Once satisfied, commit only the shared file and run promotion again to record the committed revision. Confirm the preview again. Nothing is pushed automatically. Use your normal PR workflow for publication.
+
+   ```sh
+   git diff -- AGENTS.md
+   git commit -m "Promote shared agent instructions" -- AGENTS.md
+   python3 install.py --promote
+   ```
+
+6. Run `python3 install.py --check`. Expect `Current`. Until the public commit is recorded, the checkout or checkpoint will still show pending changes.
+
+If a source changed independently, the private boundary is ambiguous, or the previous commit is unavailable, stop and reconcile manually. Older checkpoints without private snapshots require the original preferences to match their recorded hash. For missing checkpoints, follow [recovery](#recover-your-changes) before installing.
+
+Promotion requires regular source files and atomic exchange on the same filesystem as `~/.agents`. Each changed file is saved separately. If interrupted, keep the printed private recovery directory, inspect both sources and compare them with the unchanged active file. Recover wanted edits before retrying. As with [open editor saves](#recover-saves-from-an-open-editor), remove backups manually only after closing writers and verifying the result.
 
 ## One-time upgrade
 
@@ -143,6 +195,104 @@ If the installer reports changed output or an invalid checkpoint, preserve the f
      python3 "$checkout/install.py" --check
    )
    ```
+
+## Try promotion safely
+
+Use this exercise to see which edits stay private and which enter Git. You need Git, Python 3.9 or later and a checkout containing this guide. Start at the checkout root in Bash or Zsh. Use the same terminal throughout and stop on unexpected errors. The exercise uses a temporary home and a local clone with its remote removed. It never pushes changes.
+
+### Create a disposable installation
+
+These commands copy the current commit, create sample preferences and install the combined rules. The `demo_rules` function sets a temporary home only for the installer. Expect `Installed`, then `Current`. If setup fails, stop and check the printed error before continuing.
+
+```sh
+demo=$(mktemp -d "${TMPDIR:-/tmp}/agent-demo.XXXXXXXX") &&
+  git clone -q --no-local . "$demo/repo" &&
+  git -C "$demo/repo" remote remove origin &&
+  mkdir "$demo/.agents" &&
+  printf '# Private\nUse blue.\n' > "$demo/.agents/personal.md"
+printf 'Demo directory: %s\n' "$demo"
+demo_rules() {
+  HOME="${demo:?Create the demo first}" python3 "$demo/repo/install.py" "$@"
+}
+demo_rules
+demo_rules --check
+```
+
+### Recover a private edit
+
+Simulate an editor adding a line directly to the installed file. The next two installer commands **should fail**. The check detects the change and the normal install refuses to overwrite it. Run these commands individually if your shell exits on errors.
+
+```sh
+printf 'Use short headings.\n' >> "$demo/.agents/AGENTS.md"
+demo_rules --check
+demo_rules
+```
+
+Preview the change without writing anything. Look for `+Use short headings.` under `Private personal.md`. If a public diff appears, stop and inspect the private heading.
+
+```sh
+demo_rules --promote --dry-run
+```
+
+Apply the edit by typing `promote` at the prompt. The private file should contain both preferences, the check should print `Current` and Git should report no changes.
+
+```sh
+demo_rules --promote
+```
+
+After approval, verify the result.
+
+```sh
+cat "$demo/.agents/personal.md"
+demo_rules --check
+git -C "$demo/repo" status --short
+```
+
+### Promote a public edit
+
+Insert a shared rule below the first heading in the demo's installed file. The preview should show only the public addition.
+
+```sh
+python3 - "$demo/.agents/AGENTS.md" <<'PY'
+from pathlib import Path
+import sys
+
+rules = Path(sys.argv[1])
+lines = rules.read_text().splitlines(keepends=True)
+lines.insert(1, "Always verify the affected workflow.\n")
+rules.write_text("".join(lines))
+PY
+demo_rules --promote --dry-run
+```
+
+Type `promote` to apply. Inspect the unstaged diff. It should contain the new rule and neither private preference.
+
+```sh
+demo_rules --promote
+```
+
+After approval, verify the result.
+
+```sh
+git -C "$demo/repo" --no-pager diff -- AGENTS.md
+```
+
+Commit only the demo's public file. Approve the second prompt with `promote` to record the commit in the demo checkpoint. Expect `Current` and a clean Git status.
+
+```sh
+git -C "$demo/repo" -c user.name=Demo -c user.email=demo@example.org \
+  -c commit.gpgSign=false commit -m "Verify affected workflows" -- AGENTS.md
+demo_rules --promote
+```
+
+After approval, verify the result.
+
+```sh
+demo_rules --check
+git -C "$demo/repo" status --short
+```
+
+When finished, remove only the printed demo directory using your file manager. Close the terminal to discard the temporary function. For real edits, follow [Promote edits from installed rules](#promote-edits-from-installed-rules).
 
 ## Test the installer
 
