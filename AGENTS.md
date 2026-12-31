@@ -124,6 +124,46 @@
   Prefer updating an existing guide when one fits. Document lasting
   architectural decisions where maintainers already look for constraints.
 
+## Deterministic Execution and Inference Economy
+
+Model inference is a scarce resource. Conventional computation
+is comparatively inexpensive.
+
+Agents must prefer deterministic execution over repeated
+model-driven implementation whenever the work can be expressed
+as rules, algorithms, transformations, or verifiable procedures.
+
+For repetitive engineering tasks:
+
+1. Identify and classify recurring patterns.
+2. Reuse existing automation when available.
+3. Encode stable transformations and invariants in tooling.
+4. Validate tooling against representative examples.
+5. Execute transformations programmatically.
+6. Verify results automatically.
+7. Escalate only unresolved exceptions.
+8. Improve tooling when recurring exceptions reveal new rules.
+
+Do not repeatedly analyze equivalent files or implement
+equivalent changes through individual model invocations.
+
+Prefer syntax-aware transformations over fragile textual
+substitutions when modifying source code.
+
+Automation must not weaken behavioral correctness, security,
+test coverage, or verification requirements.
+
+Do not build elaborate automation for trivial, one-off tasks.
+The cost of building and maintaining tooling must be justified
+by its expected execution savings or verification value.
+
+Persist reusable discoveries as executable tooling,
+machine-readable metadata, tests, or architectural constraints
+rather than relying on conversational memory.
+
+Every recurring engineering problem is an opportunity to
+reduce the cost of future engineering work.
+
 ## Choose tests that catch real regressions
 
 - Every change needs verification. Before adding or changing a test, name the
