@@ -121,7 +121,8 @@ def sync_managed_skills(revision: str, apply: bool) -> bool:
     source = CHECKOUT / "skills"
     names = committed_skill_names(revision, source)
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    config = config_home / "skillshare" / "config.yaml"
+    # Match the CLI's override precedence and working directory, including relative paths.
+    config = CHECKOUT / Path(os.environ.get("SKILLSHARE_CONFIG") or config_home / "skillshare" / "config.yaml")
     config_exists = config.exists() or config.is_symlink()
     if not names and not config_exists:
         return True
@@ -157,22 +158,53 @@ def sync_managed_skills(revision: str, apply: bool) -> bool:
     return valid and discovery_complete
 
 
-def skillshare(binary: str, *arguments: str) -> bytes:
+def read_only_skillshare_command(binary: str) -> list[str]:
+    """Return a write-protected command prefix for the resolved Skillshare binary.
+
+    Keep the original home, config and source paths visible so native checks
+    see actual connections. Raise OSError if write protection is unavailable.
+    """
+    # Even native status/diff can migrate configuration and write operation logs.
+    if sys.platform == "darwin":
+        sandbox = shutil.which("sandbox-exec")
+        if sandbox:
+            profile = '(version 1)(allow default)(deny file-write*)(allow file-write* (literal "/dev/null"))'
+            return [sandbox, "-p", profile, binary]
+        raise OSError("Read-only Skillshare verification requires macOS sandbox-exec.")
+    if sys.platform.startswith("linux"):
+        sandbox = shutil.which("bwrap")
+        if sandbox:
+            return [sandbox, "--ro-bind", "/", "/", "--dev", "/dev", "--unshare-pid", "--proc", "/proc", "--", binary]
+        raise OSError("Read-only Skillshare verification requires bubblewrap (bwrap) on Linux.")
+    raise OSError("Read-only Skillshare verification requires macOS or Linux write protection.")
+
+
+def skillshare(command: list[str], *arguments: str) -> bytes:
     """Run the installed CLI in global, noninteractive mode and return stdout.
 
-    binary is the resolved executable; arguments are native subcommand flags.
+    command is the executable prefix, optionally write-protected; arguments
+    are native subcommand flags.
     Disable background version checks. Propagate a failed command with diagnostics.
     """
     # The launchd job must not prompt, fetch releases or interpret shell syntax.
-    environment = dict(os.environ, SKILLSHARE_AUTO_UPDATE_CHECK="false")
-    result = subprocess.run([binary, *arguments, "-g"], stdin=subprocess.DEVNULL,
+    environment = dict(os.environ, SKILLSHARE_AUTO_UPDATE_CHECK="false", NO_COLOR="1")
+    result = subprocess.run([*command, *arguments, "-g"], stdin=subprocess.DEVNULL,
                             capture_output=True, env=environment, cwd=CHECKOUT)
     if result.returncode:
         message = result.stderr.decode("utf-8", errors="replace").strip()
         if not message:
             message = result.stdout.decode("utf-8", errors="replace").strip()
         raise OSError(f"Skillshare {' '.join(arguments)} failed: {message}")
-    return result.stdout
+    # The CLI writes startup migration notices before its JSON; keep the notice visible.
+    output = result.stdout
+    if "--json" in arguments:
+        lines = output.splitlines(keepends=True)
+        migration_notice = (b"! Moving legacy data ", b"! Legacy migration failed: ",
+                            "✓ Moved legacy data ".encode())
+        while lines and lines[0].startswith(migration_notice):
+            print("Skillshare startup notice:", lines.pop(0).decode("utf-8", errors="replace").strip())
+        output = b"".join(lines)
+    return output
 
 
 def reconcile_skillshare(
@@ -188,16 +220,18 @@ def reconcile_skillshare(
     """
     # Initialize only an absent config; do not import provider-local files or create a nested repo.
     try:
+        query_command = read_only_skillshare_command(binary)
+        write_command = [binary]
         config_exists = config.exists() or config.is_symlink()
         if not config_exists:
             if not apply:
                 print("Managed skills need attention: Skillshare is not configured; run --update.")
                 return False
-            skillshare(binary, "init", "--source", str(source), "--no-copy", "--no-git",
+            skillshare(write_command, "init", "--source", str(source), "--no-copy", "--no-git",
                        "--no-skill", "--no-targets", "--mode", "merge")
 
         # Accept existing configuration only if it already uses this canonical source.
-        status = json.loads(skillshare(binary, "status", "--json"))
+        status = json.loads(skillshare(query_command, "status", "--json"))
         configured_source = Path(status["source"]["path"]).expanduser().resolve()
         if configured_source != source:
             print(f"Managed skills need attention: Skillshare source is {configured_source}; expected {source}.")
@@ -207,20 +241,20 @@ def reconcile_skillshare(
             return False
 
         # Global sync also reaches registered repositories, which this global installer does not own.
-        projects = json.loads(skillshare(binary, "project", "list", "--json"))["projects"]
+        projects = json.loads(skillshare(query_command, "project", "list", "--json"))["projects"]
         if projects:
             print("Managed skills need attention: Skillshare has registered projects; "
                   "global automatic sync would modify their files. Review configuration first.")
             return False
 
         # Only register missing roots; Skillshare owns the actual links, checksums and manifests.
-        targets = json.loads(skillshare(binary, "target", "list", "--json"))["targets"]
-        configured_names = configure_skill_targets(binary, roots, targets, apply, discovery_complete)
+        targets = json.loads(skillshare(query_command, "target", "list", "--json"))["targets"]
+        configured_names = configure_skill_targets(write_command, roots, targets, apply, discovery_complete)
         if configured_names is None:
             return False
         if apply:
-            skillshare(binary, "sync", "--json")
-        return verify_skillshare_diff(binary, roots, names, configured_names)
+            skillshare(write_command, "sync", "--json")
+        return verify_skillshare_diff(query_command, roots, names, configured_names)
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f"Managed skills need attention: {error}")
         return False
@@ -248,12 +282,13 @@ def safe_skill_roots(home: Path, roots: list[Path]) -> list[Path]:
 
 
 def configure_skill_targets(
-    binary: str, roots: list[Path], targets: list[dict], apply: bool, discovery_complete: bool
+    command: list[str], roots: list[Path], targets: list[dict], apply: bool, discovery_complete: bool
 ) -> Optional[set[str]]:
     """Check configured targets and optionally register absent supported directories.
 
-    Existing names, filters and modes remain untouched. Refuse unsafe or
-    incompatible enabled targets rather than invoking a potentially destructive sync.
+    command is the Skillshare executable prefix. Existing names, filters and
+    modes remain untouched. Refuse unsafe or incompatible enabled targets
+    rather than invoking a potentially destructive sync.
     discovery_complete permits retirement of absent installer-registered provider roots.
     Return enabled target names or None when configuration cannot be verified.
     """
@@ -277,7 +312,7 @@ def configure_skill_targets(
                 print(f"Managed skills need attention: no detected provider for {path}; "
                       f"review Skillshare target {target['name']}.")
                 return None
-            skillshare(binary, "target", "remove", target["name"])
+            skillshare(command, "target", "remove", target["name"])
             enabled_names.remove(target["name"])
             used_names.remove(target["name"])
             continue
@@ -307,9 +342,9 @@ def configure_skill_targets(
             continue
         try:
             root.mkdir(parents=True, exist_ok=True)
-            skillshare(binary, "target", "add", name, str(root))
+            skillshare(command, "target", "add", name, str(root))
             # An existing global configuration might otherwise default to whole-directory links.
-            skillshare(binary, "target", name, "--mode", "merge")
+            skillshare(command, "target", name, "--mode", "merge")
             used_names.add(name)
             enabled_names.add(name)
         except OSError as error:
@@ -331,16 +366,17 @@ def skill_target_name(home: Path, root: Path) -> str:
 
 
 def verify_skillshare_diff(
-    binary: str, roots: list[Path], names: set[str], expected_targets: set[str]
+    command: list[str], roots: list[Path], names: set[str], expected_targets: set[str]
 ) -> bool:
     """Verify native sync status without rewriting targets, ignoring unrelated local skills.
 
-    Skillshare reports local-only resources separately from actionable drift;
+    command is the Skillshare executable prefix. Skillshare reports local-only
+    resources separately from actionable drift;
     an empty-source preservation warning is not convergence. expected_targets
     contains every enabled target that must be represented in native results.
     """
     # Native diff distinguishes local overrides, missing and stale managed resources.
-    results = json.loads(skillshare(binary, "diff", "--json"))["targets"]
+    results = json.loads(skillshare(command, "diff", "--json"))["targets"]
     reported = {target["name"] for target in results}
     valid = expected_targets.issubset(reported)
     if not valid:
@@ -352,7 +388,7 @@ def verify_skillshare_diff(
             valid = False
     # Native diff can report convergence even if per-skill routing excludes a global target.
     # Require an actual managed count for each required directory, not just a matching local copy.
-    status = json.loads(skillshare(binary, "status", "--json"))
+    status = json.loads(skillshare(command, "status", "--json"))
     counts = {Path(target["path"]).resolve(): target["synced_count"]
               for target in status["targets"] if target["skills_enabled"]}
     for root in roots:
@@ -436,7 +472,7 @@ def skill_discovery_roots(home: Path) -> SkillDiscovery:
     failed = False
     if profiles.exists() or profiles.is_symlink():
         try:
-            detected = sorted(path for path in profiles.iterdir() if path.is_dir() or path.is_symlink())
+            detected = sorted(path for path in profiles.iterdir() if path.is_dir())
         except OSError as error:
             print(f"Managed skills need attention: cannot enumerate {profiles}: {error}")
             failed = True
@@ -785,7 +821,7 @@ def discover_agent_connections(home: Path) -> list[AgentConnection]:
     except OSError:
         detected.append(AgentConnection("T3 Antigravity", profiles, discovery_error=True))
         return detected
-    profile_homes = sorted(path for path in profile_candidates if path.is_dir() or path.is_symlink())
+    profile_homes = sorted(path for path in profile_candidates if path.is_dir())
     if not profile_homes:
         print(f"Assistant profiles not detected: T3 Antigravity ({profiles})")
     for profile in profile_homes:

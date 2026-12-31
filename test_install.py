@@ -30,6 +30,8 @@ class InstallationTests(unittest.TestCase):
                                 XDG_CONFIG_HOME=str(self.home / ".config"),
                                 XDG_DATA_HOME=str(self.home / ".local" / "share"),
                                 XDG_CACHE_HOME=str(self.home / ".cache"),
+                                XDG_STATE_HOME=str(self.home / ".local" / "state"),
+                                SKILLSHARE_CONFIG=str(self.home / ".config" / "skillshare" / "config.yaml"),
                                 SKILLSHARE_AUTO_UPDATE_CHECK="false")
         self.directory = self.home / ".agents"
         self.directory.mkdir()
@@ -164,12 +166,83 @@ class InstallationTests(unittest.TestCase):
 
         # The scheduled no-op update must repair links without republishing unchanged rules.
         self.install("--update")
+        operations = self.home / ".local" / "state" / "skillshare" / "logs" / "operations.log"
+        original_log = operations.read_bytes()
+
+        # A healthy check must also leave the CLI's operation history in place.
         self.install("--check")
+        self.assertEqual(operations.read_bytes(), original_log, "Do not append or change operation history")
+
+        # A legacy log location must not be migrated even if the normal state directory is absent.
+        legacy_logs = config.parent / "logs"
+        operations.parent.rename(legacy_logs)
+        legacy_log = legacy_logs / operations.name
+        self.install("--check")
+        self.assertFalse(operations.parent.exists(), "Do not create or migrate the state logs directory")
+        self.assertTrue(legacy_log.is_file(), "Do not relocate legacy logs during a read-only check")
+        self.assertEqual(legacy_log.read_bytes(), original_log, "Preserve legacy operation history")
         for link in (missing, new_root / source.name):
             self.assertTrue(link.is_symlink(), f"Update must create missing connection {link}")
             self.assertEqual(link.resolve(strict=True), source.resolve(strict=True),
                              f"Connect {link} to the live committed skill")
         self.assertEqual(self.state.read_bytes(), checkpoint, "Skill repair must not republish current rules")
+
+    def test_skillshare_configuration_override_is_used_for_check_and_update(self) -> None:
+        """An existing configuration at either CLI override path must remain the active configuration."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        self.install("--update")
+        default_config = self.home / ".config" / "skillshare" / "config.yaml"
+        custom_config = self.home / "custom-config" / "config.yaml"
+        custom_config.parent.mkdir()
+        default_config.rename(custom_config)
+        original_config = custom_config.read_bytes()
+        installed = self.directory / "skills" / source.name
+        relative_override = os.path.relpath(custom_config, self.checkout)
+
+        # Both forms must identify the existing configuration, not reinitialize the default location.
+        for override in (str(custom_config), relative_override):
+            with self.subTest(override=override):
+                self.environment["SKILLSHARE_CONFIG"] = override
+                self.install("--check")
+                installed.unlink()
+                self.install("--check", succeeds=False)
+                self.install("--update")
+                self.install("--check")
+
+                # Scheduled repair must preserve native settings and use the same canonical source.
+                self.assertEqual(installed.resolve(strict=True), source, "Repair through the override configuration")
+                self.assertEqual(custom_config.read_bytes(), original_config, "Preserve existing configured targets")
+                self.assertFalse(default_config.exists(), "Never initialize an unused default configuration")
+
+    def test_skill_operations_preserve_legacy_foreign_configuration_and_registry(self) -> None:
+        """Reject a foreign source without migrating its legacy configuration or registry in place."""
+        self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        self.install("--update")
+        config = self.home / ".config" / "skillshare" / "config.yaml"
+        foreign_source = self.home / "foreign" / "skills"
+        foreign_skill = foreign_source / "foreign-helper" / "SKILL.md"
+        foreign_skill.parent.mkdir(parents=True)
+        foreign_skill.write_text("Foreign behavior.\n")
+        target = self.home / "other-target"
+        target.mkdir()
+
+        # Simulate an older configuration with flat target fields and a separate legacy registry.
+        config.write_text(f"source: {foreign_source}\nmode: merge\ntargets:\n"
+                          f"  foreign-target:\n    path: {target}\n    mode: merge\n")
+        registry = config.with_name("registry.yaml")
+        registry.write_text("skills:\n  - name: foreign-helper\n    source: foreign/example\n")
+        original_config = config.read_bytes()
+        original_registry = registry.read_bytes()
+
+        # Reject a mismatched source before either operation can migrate or synchronize its configuration.
+        for option in ("--check", "--update"):
+            with self.subTest(option=option):
+                self.install(option, succeeds=False)
+                self.assertEqual(config.read_bytes(), original_config, "Never migrate foreign target settings")
+                self.assertTrue(registry.is_file(), "Never relocate a foreign legacy registry")
+                self.assertEqual(registry.read_bytes(), original_registry, "Preserve foreign registry bytes")
+                self.assertFalse((foreign_source / registry.name).exists(), "Never write into the foreign source")
+                self.assertFalse((target / foreign_skill.parent.name).exists(), "Never synchronize foreign targets")
 
     def test_skill_removed_profile_is_not_recreated_by_scheduled_updates(self) -> None:
         """Retire the installer-registered native target when a T3 profile is removed."""
@@ -203,6 +276,38 @@ class InstallationTests(unittest.TestCase):
         for root in roots[:-1]:
             self.assertEqual((root / source.name).resolve(strict=True), source,
                              f"Preserve the other active provider skill at {root}")
+
+    def test_skill_dangling_profile_symlink_is_retired_without_recreating_destination(self) -> None:
+        """A deleted destination behind an existing T3 profile alias is no longer an active provider."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        profiles = self.home / ".t3" / "userdata" / "providers" / "antigravity"
+        profile_alias = profiles / "aliased-provider"
+        profiles.mkdir(parents=True)
+        destination = self.home / "isolated-provider"
+        config = destination / "config"
+        config.mkdir(parents=True)
+        (config / "GEMINI.md").symlink_to(self.rules)
+        profile_alias.symlink_to(destination, target_is_directory=True)
+        removed_root = config / "skills"
+        self.install("--update")
+        self.assertEqual((removed_root / source.name).resolve(strict=True), source,
+                         "A live profile symlink must expose the canonical skill")
+
+        # Keep the alias but simulate removal of its physical provider directory.
+        shutil.rmtree(destination)
+        self.install("--check", succeeds=False)
+        self.assertFalse(destination.exists(), "Read-only checking must leave the deleted destination absent")
+
+        # The next scheduled update must retire the target rather than recreate the missing profile.
+        self.install("--update")
+        self.install("--check")
+        targets = json.loads(self.skillshare("target", "list", "--json"))["targets"]
+        remaining_paths = {Path(target["path"]).resolve() for target in targets}
+        self.assertNotIn(removed_root, remaining_paths, "Retire the deleted provider's native target")
+        self.assertFalse(destination.exists(), "Never recreate the deleted profile's physical directory")
+        self.assertTrue(profile_alias.is_symlink(), "Preserve the user's existing alias")
+        self.assertEqual((self.directory / "skills" / source.name).resolve(strict=True), source,
+                         "Preserve the shared provider's canonical skill")
 
     def test_skill_updates_propagate_and_removed_owned_links_are_pruned(self) -> None:
         """Upstream content and removal must reach providers without touching unrelated links."""

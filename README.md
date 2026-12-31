@@ -22,7 +22,7 @@ Run these commands from the checkout root. Preview local edits before installing
 
 Edit private preferences in `~/.agents/personal.md`. The installer combines them with committed public standards in `~/.agents/AGENTS.md`. Without private preferences it installs only public rules. Direct edits to the generated file block subsequent installs until you [promote edits](#promote-edits-from-installed-rules) or [recover your changes](#recover-your-changes).
 
-With Git, Python 3.9 or later and [Skillshare](https://skillshare.runkids.cc/), run these commands once. Install Skillshare first (on macOS, `brew install skillshare`; on Linux follow its official installation guide). If you already have a checkout, skip the clone and replace `$HOME/.agents/agent-standards` with its actual path in every command, including updates. For an older checkout, follow the [one-time upgrade](#one-time-upgrade) first.
+With Git, Python 3.9 or later and [Skillshare](https://skillshare.runkids.cc/), run these commands once. Install Skillshare first (on macOS, `brew install skillshare`; on Linux follow its official installation guide and install Bubblewrap with your package manager). If you already have a checkout, skip the clone and replace `$HOME/.agents/agent-standards` with its actual path in every command, including updates. For an older checkout, follow the [one-time upgrade](#one-time-upgrade) first.
 
 ```sh
 git clone https://github.com/AlexMaskovyak/agent-standards.git "$HOME/.agents/agent-standards"
@@ -75,7 +75,10 @@ following documented global skill discovery directories:
 [Skillshare](https://github.com/runkids/skillshare) owns skill distribution,
 conflict handling and synchronization diagnostics. The installer uses the
 normal global Skillshare configuration (`~/.config/skillshare/config.yaml`,
-or the configured XDG directory). It initializes an absent configuration
+or the configured XDG directory). `SKILLSHARE_CONFIG` in the installer's
+environment overrides that path; relative paths are interpreted from the
+checkout. A shell-only environment override does not reach the scheduled
+launchd job. It initializes an absent configuration
 with the canonical checkout's `skills/` directory as source, without
 importing local skills, installing bundled skills or initializing another
 Git repository. It registers missing detected targets in merge mode
@@ -134,7 +137,16 @@ skillshare diff -g
 python3 "$HOME/.agents/agent-standards/auto_update.py" --status
 ```
 
-The check is read-only and fails on missing targets, canonical source drift,
+The installer inspects Skillshare with filesystem writes blocked by macOS's built-in
+`sandbox-exec`, or Linux's Bubblewrap (`bwrap`). On Linux, install Bubblewrap
+using your distribution's package manager before installing, updating or checking skills. If write
+protection is unavailable or cannot start, verification fails rather than
+running a potentially writing command. This prevents even Skillshare's
+automatic configuration migrations and operation logs during checks and
+before accepting an existing configuration for an update. Authorized native
+initialization, target configuration and synchronization still permit writes.
+
+The check fails on missing targets, canonical source drift,
 unresolved Skillshare differences, or a canonical skill excluded by per-skill
 routing from a required global target. The installer checks the committed
 source inventory and exact bytes, rejects a dirty checkout, feature branch
@@ -521,8 +533,8 @@ From the repository root run `python3 -B -m unittest -v`. Tests use temporary ho
 
 ### Installer integration tests
 
-Install Skillshare v0.38.10 (or a compatible current release) on PATH before
-running the standard-library test suite:
+Install Skillshare v0.38.10 (or a compatible current release) on PATH and, on
+Linux, Bubblewrap before running the standard-library test suite:
 
 ```sh
 python3 -B -m unittest -q
