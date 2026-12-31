@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -25,12 +26,17 @@ CHECKOUT = Path(__file__).resolve().parent
 RULES = Path.home() / ".agents" / "AGENTS.md"
 STATE = RULES.with_name("install-state.json")
 PRIVATE = RULES.with_name("personal.md")
+CLAUDE_RECEIPT = RULES.with_name("claude-instruction-load.json")
+MAX_ROLLOUT_BYTES = 32 * 1024 * 1024
 
 
 def main() -> None:
     """Check local rules or install a clean revision. Stop before updating if edits could be lost."""
     # Compare the installed file with the previous output before changing the checkout.
     options = parse_options()
+    if options.record_claude_load:
+        record_claude_load()
+        return
     clean_checkout()
     preferences = private_rules()
     revision = commit_id("HEAD")
@@ -53,6 +59,7 @@ def main() -> None:
         if checkpoint != expected:
             sys.exit("Local sources changed. Run install.py to install them.")
         print(f"Current at {revision}: {RULES}")
+        verify_agent_connections(Path.home(), RULES, contents, configure_runtime=bool(options.update))
         return
 
     # Refresh the public source only after validating the old installation.
@@ -65,12 +72,453 @@ def main() -> None:
     # Periodic updates must not replace an already-current installation.
     if options.update and checkpoint == fingerprints(revision, standards, preferences, contents):
         print(f"Current at {revision}: {RULES}")
+        verify_agent_connections(Path.home(), RULES, contents, configure_runtime=bool(options.update))
         return
 
     # Bind the checkpoint to exactly the bytes being installed.
     state = installation_state(revision, Sources(standards, preferences), contents)
     install_rules(contents, state, previous)
     print(f"Installed {revision} at {RULES}")
+    if options.update:
+        verify_agent_connections(Path.home(), RULES, contents, configure_runtime=bool(options.update))
+
+
+@dataclass(frozen=True)
+class AgentConnection:
+    """Describe the documented global instructions entry point for one detected assistant."""
+
+    name: str
+    path: Path
+    uses_import: bool = False
+    discovery_error: bool = False
+
+
+def verify_agent_connections(
+    home: Path, rules: Path, expected_contents: bytes, configure_runtime: bool = False
+) -> None:
+    """Report documented assistant entry points under home and fail on broken detected connections.
+
+    rules is the shared AGENTS.md and expected_contents is the verified source content.
+    Confirm the active file still matches before inspecting local settings, without
+    invoking a model or changing any configuration. Missing provider homes are reported
+    as not detected. Inspect runtime evidence for connected assistants; configure_runtime
+    permits an idempotent Claude audit hook registration during updates only.
+    """
+    # Do not attest a connection to rules that changed after the install or check.
+    active_rules_match = not rules.is_symlink() and rules.is_file() and rules.read_bytes() == expected_contents
+    if not active_rules_match:
+        sys.exit("Shared rules changed during connection verification. Run --check again.")
+    target = rules.resolve(strict=True)
+
+    # Discover known provider homes, then verify each detected entry point.
+    connections = discover_agent_connections(home)
+    verified = []
+    problems = []
+    for connection in connections:
+        if connection.discovery_error:
+            matches = False
+        elif connection.uses_import:
+            matches = imports_shared_rules(connection.path, target)
+        else:
+            matches = links_to_shared_rules(connection.path, target)
+        if matches:
+            verified.append(connection.name)
+            print(f"Assistant connection verified: {connection.name} ({connection.path})")
+            report_runtime(connection, expected_contents, configure_runtime)
+        else:
+            problems.append(connection.name)
+            if connection.discovery_error:
+                print(f"Assistant connection needs attention: {connection.name}: cannot enumerate {connection.path}")
+            else:
+                requirement = "must contain a standalone import of" if connection.uses_import else "must be a symbolic link to"
+                print(f"Assistant connection needs attention: {connection.name}: {connection.path} {requirement} {target}")
+
+    # A missing provider home is not proof that the agent is absent or configured elsewhere.
+    if not connections:
+        print("No documented assistant homes detected. Connect assistants as described in README.md.")
+    print(f"Verified {len(verified)} of {len(connections)} detected assistant connections. "
+          "Runtime evidence is reported separately; model obedience is not verified.")
+    if problems:
+        sys.exit("One or more detected assistant connections need attention. See README.md.")
+
+
+def report_runtime(connection: AgentConnection, expected_contents: bytes, configure_runtime: bool) -> None:
+    """Report available runtime evidence for a connected provider without exposing instruction text.
+
+    expected_contents is the installed file; configure_runtime permits registering the Claude
+    observation hook. Missing, stale or unsupported evidence is diagnostic, not a link failure.
+    """
+    # Codex persists its assembled instruction state; Claude emits a load notification.
+    try:
+        if connection.name in ("Codex", "T3 Codex"):
+            result = codex_runtime_status(connection.path.parent, expected_contents)
+        elif connection.uses_import:
+            result = claude_runtime_status(connection.path.parent, expected_contents, configure_runtime)
+        else:
+            result = "unsupported (no documented instruction-load evidence)"
+    except (OSError, UnicodeError, ValueError, RuntimeError):
+        result = "unavailable (could not inspect or configure local runtime evidence)"
+    print(f"Assistant runtime: {connection.name}: {result}")
+
+
+def codex_runtime_status(provider_home: Path, expected_contents: bytes) -> str:
+    """Compare the newest local Codex rollout's persisted AGENTS.md state with installed rules.
+
+    provider_home is the documented Codex home. Inspect only the latest modified regular
+    rollout under sessions/YYYY/MM/DD; never start Codex or print transcript content.
+    Large, unreadable or unsupported rollouts provide no attestation.
+    """
+    # Inspect one session per poll, not the entire historical conversation archive.
+    sessions = provider_home / "sessions"
+    candidates = sessions.glob("*/*/*/rollout-*.jsonl")
+    regular_rollouts = (path for path in candidates if not path.is_symlink() and path.is_file())
+    latest = max(regular_rollouts, key=lambda path: path.stat().st_mtime_ns, default=None)
+    if latest is None:
+        return "pending (no local session record)"
+    if latest.stat().st_size > MAX_ROLLOUT_BYTES:
+        return "unavailable (latest session exceeds inspection limit)"
+    instructions = latest_codex_instructions(latest)
+    if instructions is None:
+        return "pending (no supported instruction state in latest session)"
+
+    # Codex places global instructions before thread/project instructions.
+    expected = expected_contents.decode("utf-8").strip()
+    project_separator = "\n\n--- project-doc ---\n\n"
+    valid_prefix = instructions == expected or instructions.startswith(expected + project_separator)
+    if valid_prefix:
+        return "current (latest recorded session instruction state)"
+    return "stale or incomplete (latest recorded session; start a new session or check its context)"
+
+
+def latest_codex_instructions(rollout: Path) -> Optional[str]:
+    """Read Codex 0.180 world-state JSONL records and return the latest AGENTS.md text.
+
+    A full snapshot resets earlier state; a JSON merge patch updates only supplied fields.
+    Missing or malformed records cannot establish current evidence. A partially
+    written final record also leaves verification pending until the next poll.
+    """
+    instructions = None
+    # Parse only structured harness state, not prompts, assistant text or tool output.
+    with rollout.open("rb") as stream:
+        remaining = MAX_ROLLOUT_BYTES
+        while remaining:
+            line = stream.readline(remaining + 1)
+            if not line:
+                return instructions
+            remaining -= len(line)
+            if remaining < 0 or not line.endswith(b"\n"):
+                return None
+            record = json.loads(line)
+            if not isinstance(record, dict) or record.get("type") != "world_state":
+                continue
+            payload = record.get("payload")
+            if not isinstance(payload, dict):
+                return None
+            state = payload.get("state")
+            full = payload.get("full")
+            if not isinstance(state, dict) or not isinstance(full, bool):
+                return None
+            if full:
+                instructions = None
+            if "agents_md" in state:
+                section = state["agents_md"]
+                # JSON merge patches preserve text when only the directory changes.
+                if not isinstance(section, dict):
+                    instructions = None
+                elif "text" in section:
+                    text = section["text"]
+                    instructions = text if isinstance(text, str) else None
+    return None
+
+
+def claude_runtime_status(provider_home: Path, expected_contents: bytes, configure_runtime: bool) -> str:
+    """Report the last Claude instruction-load receipt and optionally register its audit hook.
+
+    The hook hashes the file at callback time, not the exact model input. A missing
+    receipt or one for different bytes is pending or stale, never a successful check.
+    """
+    # Register only on an update; --check never modifies client settings.
+    if not claude_hook_registered(provider_home, configure_runtime):
+        return "pending (instruction-load hook not registered; run --update)"
+    if not CLAUDE_RECEIPT.is_file() or CLAUDE_RECEIPT.is_symlink():
+        return "pending (no shared instruction-load event; start a new session)"
+    receipt = json.loads(CLAUDE_RECEIPT.read_bytes())
+    if not isinstance(receipt, dict):
+        return "unavailable (invalid instruction-load receipt)"
+    expected_hash = sha256(expected_contents).hexdigest()
+    if receipt.get("sha256") == expected_hash:
+        return "current file observed at load callback (not exact model input)"
+    return "stale (last load callback observed different file bytes)"
+
+
+def claude_hook_registered(provider_home: Path, configure_runtime: bool) -> bool:
+    """Check or append the managed Claude InstructionsLoaded hook in regular user settings.
+
+    Preserve other settings and hooks. Refuse symlinks, invalid JSON, disabled hooks
+    and concurrent edits. Only configure_runtime permits writing a private backup
+    and replacing settings. Return whether the exact command is registered.
+    """
+    settings = provider_home / "settings.json"
+    if provider_home.is_symlink() or settings.is_symlink():
+        return False
+    if settings.exists() and not settings.is_file():
+        return False
+    previous = settings.read_bytes() if settings.exists() else None
+    config = json.loads(previous) if previous is not None else {}
+    if not isinstance(config, dict) or config.get("disableAllHooks"):
+        return False
+    hooks = config.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        return False
+    entries = hooks.setdefault("InstructionsLoaded", [])
+    if not isinstance(entries, list):
+        return False
+
+    # The command runs the existing trusted installer checkout in isolated Python mode.
+    command = shlex.join([sys.executable, "-I", str(CHECKOUT / "install.py"), "--record-claude-load"])
+    hook = {"type": "command", "command": command}
+    entry = {"hooks": [hook]}
+    if any(claude_managed_hook(item) for item in entries):
+        return True
+    if not configure_runtime:
+        return False
+    entries.append(entry)
+    contents = (json.dumps(config, indent=2) + "\n").encode("utf-8")
+    save_claude_settings(settings, previous, contents)
+    return True
+
+
+def claude_managed_hook(entry: object) -> bool:
+    """Return whether an unconditional hook entry runs this checkout's recorder.
+
+    Accept custom executable names so manual and scheduled checks do not duplicate
+    the same recorder command. This checks configuration, not whether the executable
+    will successfully run the hook. Ignore malformed or conditional entries.
+    """
+    if not isinstance(entry, dict):
+        return False
+    # Claude treats an omitted, empty or wildcard matcher as unconditional.
+    if entry.get("matcher") not in (None, "", "*", ".*", "^.*$"):
+        return False
+    hooks = entry.get("hooks")
+    if not isinstance(hooks, list):
+        return False
+    for hook in hooks:
+        if not isinstance(hook, dict) or hook.get("type") != "command":
+            continue
+        command = hook.get("command")
+        if not isinstance(command, str):
+            continue
+        try:
+            arguments = shlex.split(command)
+        except ValueError:
+            continue
+        if len(arguments) != 4:
+            continue
+        executable = Path(arguments[0])
+        matches_recorder = arguments[1:] == ["-I", str(CHECKOUT / "install.py"), "--record-claude-load"]
+        # Interpreter names vary (free-threaded Python, wrappers and custom installs).
+        is_executable = executable.is_absolute() and executable.is_file() and os.access(executable, os.X_OK)
+        if is_executable and matches_recorder:
+            return True
+    return False
+
+
+def save_claude_settings(settings: Path, previous: Optional[bytes], contents: bytes) -> None:
+    """Create or update Claude settings with a private backup of any displaced file.
+
+    previous is the reviewed content or None for a new file. Preserve permissions
+    on existing settings and refuse concurrent changes before replacement.
+    """
+    # Stage in the settings directory so publication is atomic on its filesystem.
+    with installation_lock(runtime_observation=True):
+        if settings.is_symlink() or (settings.read_bytes() if settings.exists() else None) != previous:
+            raise RuntimeError("Claude settings changed during hook registration.")
+        directory = Path(tempfile.mkdtemp(prefix="agent-standards-", dir=settings.parent))
+        pending = directory / settings.name
+        pending.touch(mode=0o600)
+        pending.write_bytes(contents)
+        if previous is None:
+            os.link(pending, settings)
+            pending.unlink()
+            directory.rmdir()
+            return
+        pending.chmod(stat.S_IMODE(settings.stat().st_mode))
+        exchange_rules(pending, settings)
+        if pending.is_symlink() or pending.read_bytes() != previous:
+            # Retain the displaced edit and report its private location for recovery.
+            print(f"Claude settings edit retained at {pending}; inspect both files.")
+            raise RuntimeError("Concurrent Claude settings edit retained in private backup.")
+        print(f"Previous Claude settings saved at {pending}")
+
+
+def record_claude_load() -> None:
+    """Record a local Claude InstructionsLoaded event for the installed rules, without logging text.
+
+    Claude supplies JSON on stdin. Ignore unrelated files and malformed events.
+    The receipt contains only a content hash and UTC callback time; publish it
+    atomically with owner-only permissions. No Git or model command is run.
+    """
+    try:
+        event = json.load(sys.stdin)
+    except (ValueError, UnicodeError):
+        return
+    if not isinstance(event, dict) or event.get("hook_event_name") != "InstructionsLoaded":
+        return
+    file_path = event.get("file_path")
+    if not isinstance(file_path, str) or not Path(file_path).is_absolute():
+        return
+    try:
+        matches = Path(file_path).resolve(strict=True) == RULES.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return
+    if not matches:
+        return
+
+    # Hash the shared file as observed by the callback, rather than saving its content.
+    try:
+        with installation_lock(runtime_observation=True):
+            receipt = {"sha256": sha256(RULES.read_bytes()).hexdigest(),
+                       "observed_at": datetime.now(timezone.utc).isoformat()}
+            with tempfile.NamedTemporaryFile(mode="w", dir=RULES.parent, delete=False) as pending:
+                json.dump(receipt, pending)
+                pending_path = Path(pending.name)
+            try:
+                pending_path.replace(CLAUDE_RECEIPT)
+            finally:
+                pending_path.unlink(missing_ok=True)
+    except RuntimeError:
+        # A concurrent rules publication makes this observation inconclusive.
+        return
+
+
+def discover_agent_connections(home: Path) -> list[AgentConnection]:
+    """Return documented connection paths for existing provider homes under home.
+
+    Inspect Codex, Claude Code, the T3 shared Codex home and each T3 Antigravity profile.
+    Report missing documented homes without assuming whether those providers are installed elsewhere.
+    """
+    # Detect each supported default or shared provider home independently.
+    candidates = [
+        AgentConnection("Codex", home / ".codex" / "AGENTS.md"),
+        AgentConnection("Claude Code", home / ".claude" / "CLAUDE.md", uses_import=True),
+        AgentConnection("T3 Codex", home / ".t3" / "codex-shared" / "AGENTS.md"),
+    ]
+    detected = []
+    for connection in candidates:
+        provider_home = connection.path.parent
+        home_detected = provider_home.exists() or provider_home.is_symlink()
+        if home_detected:
+            detected.append(effective_codex_connection(connection))
+        else:
+            print(f"Assistant home not detected: {connection.name} ({provider_home})")
+
+    # Each Antigravity profile has its own configuration, so missing config files must be reported.
+    profiles = home / ".t3" / "userdata" / "providers" / "antigravity"
+    profiles_missing = not profiles.exists() and not profiles.is_symlink()
+    try:
+        profile_candidates = [] if profiles_missing else list(profiles.iterdir())
+    except OSError:
+        detected.append(AgentConnection("T3 Antigravity", profiles, discovery_error=True))
+        return detected
+    profile_homes = sorted(path for path in profile_candidates if path.is_dir() or path.is_symlink())
+    if not profile_homes:
+        print(f"Assistant profiles not detected: T3 Antigravity ({profiles})")
+    for profile in profile_homes:
+        detected.append(AgentConnection(f"T3 Antigravity ({profile.name})", profile / "config" / "GEMINI.md"))
+    return detected
+
+
+def effective_codex_connection(connection: AgentConnection) -> AgentConnection:
+    """Return the higher-priority Codex override when it is present and nonempty."""
+    if connection.path.name != "AGENTS.md":
+        return connection
+    override = connection.path.with_name("AGENTS.override.md")
+    # An invalid override is not grounds for claiming the lower-priority file is loaded.
+    override_present = override.exists() or override.is_symlink()
+    if override_present:
+        if not override.is_file():
+            return AgentConnection(connection.name, override)
+        try:
+            has_override = bool(override.read_text(encoding="utf-8", errors="replace").strip())
+        except OSError:
+            has_override = True
+        if has_override:
+            return AgentConnection(connection.name, override)
+    return connection
+
+
+def links_to_shared_rules(path: Path, target: Path) -> bool:
+    """Return whether path is a live symbolic link resolving to target, not a copy or hard link."""
+    # Atomic replacement of the target must remain visible through the assistant's entry point.
+    if not path.is_symlink():
+        return False
+    try:
+        return path.resolve(strict=True) == target
+    except (OSError, RuntimeError):
+        return False
+
+
+def imports_shared_rules(path: Path, target: Path) -> bool:
+    """Return whether a regular Claude memory file contains a standalone import resolving to target.
+
+    Recognize the documented relative import or an absolute path. Ignore imports in fenced
+    code examples and HTML comments. Also accept a direct symbolic link to the shared rules.
+    """
+    if links_to_shared_rules(path, target):
+        return True
+    # Relative imports via a different symlink may resolve differently in the assistant.
+    if path.is_symlink() or not path.is_file():
+        return False
+    # A missing or unreadable file cannot establish a configured import.
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return False
+
+    # Do not count the literal import text in Markdown examples or comments.
+    for line in standalone_imports(lines):
+        try:
+            import_path = Path(line[1:]).expanduser()
+            if (path.parent / import_path).resolve(strict=True) == target:
+                return True
+        except (OSError, RuntimeError):
+            continue
+    return False
+
+
+def standalone_imports(lines: list[str]) -> Iterator[str]:
+    """Yield unindented standalone @imports outside fenced code blocks and HTML comments.
+
+    This recognizes the documented memory import form, not arbitrary Markdown.
+    Treat ambiguous or incomplete markup conservatively rather than claiming a live import.
+    """
+    fence = ""
+    in_comment = False
+    for line in lines:
+        # Track fenced code examples before considering an import.
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence:
+            closes_fence = marker is not None and marker.group(1).startswith(fence) and not marker.group(2).strip()
+            if closes_fence:
+                fence = ""
+            continue
+        # An opening fence outside comments may contain literal comment markers.
+        if marker and not in_comment:
+            fence = marker.group(1)
+            continue
+        # Ignore HTML comments, including multiline comments containing import examples.
+        contains_comment = in_comment or "<!--" in line
+        if contains_comment:
+            for delimiter in re.findall(r"<!--|-->", line):
+                if in_comment and delimiter == "-->":
+                    in_comment = False
+                elif not in_comment and delimiter == "<!--":
+                    in_comment = True
+            continue
+        is_import_line = line.startswith("@") and len(line) > 1
+        if is_import_line:
+            yield line.rstrip()
 
 
 def parse_options() -> argparse.Namespace:
@@ -79,9 +527,10 @@ def parse_options() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--update", action="count", default=0, help="Advance clean main and install.")
-    modes.add_argument("--check", action="count", default=0, help="Check local files without writing or fetching.")
+    modes.add_argument("--check", action="count", default=0, help="Check installed rules and detected assistant connections without writing or fetching.")
     modes.add_argument("--promote", action="store_true", help="Review active edits and approve source changes.")
     modes.add_argument("--recover", action="store_true", help="Review and rebuild installed rules with a private backup.")
+    modes.add_argument("--record-claude-load", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--dry-run", action="store_true", help="Preview promotion or recovery without writing or prompting.")
     options = parser.parse_args()
     supports_preview = options.promote or options.recover
@@ -600,13 +1049,19 @@ def install_rules(contents: bytes, state: dict[str, str], previous: dict[Path, b
 
 
 @contextmanager
-def installation_lock() -> Iterator[None]:
-    """Hold the per-user writer lock until exit. Reject overlapping writers without waiting."""
+def installation_lock(runtime_observation: bool = False) -> Iterator[None]:
+    """Hold the per-user writer lock until exit; reject overlapping writers without waiting.
+
+    A runtime_observation caller can report contention as unavailable instead of
+    terminating the installer. Other callers retain the existing fatal refusal.
+    """
     directory = os.open(RULES.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         try:
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            if runtime_observation:
+                raise RuntimeError("Another installer is writing rules. Retry after it finishes.")
             sys.exit("Another installer is writing rules. Retry after it finishes.")
         yield
     finally:

@@ -10,7 +10,7 @@ Run these commands from the checkout root. Preview local edits before installing
 
 | Command | Effect |
 | --- | --- |
-| `python3 install.py --check` | Read local files and report differences without fetching or writing. |
+| `python3 install.py --check` | Verify local rules and detected assistant connections without fetching or writing. |
 | `python3 install.py --promote --dry-run` | Preview public and private edits without writing. |
 | `python3 install.py --promote` | Apply approved edits to their sources or record a completed public commit. |
 | `python3 install.py` | Install committed rules and private preferences locally. |
@@ -33,7 +33,7 @@ Keep optional private rules in `~/.agents/personal.md`, outside the checkout. Ru
 
 ## Connect assistants once
 
-Point each assistant at `~/.agents/AGENTS.md` once. The installer leaves client settings alone. For example, if Codex has no existing instructions, run these commands to create a link. If the link command fails, inspect the existing file and preserve any rules you need.
+Point each assistant at `~/.agents/AGENTS.md` once. The installer preserves existing instruction files. Scheduled updates can register the Claude runtime audit hook described below. For example, if Codex has no existing instructions, run these commands to create a link. If the link command fails, inspect the existing file and preserve any rules you need.
 
 ```sh
 mkdir -p "$HOME/.codex"
@@ -54,6 +54,61 @@ If you use these T3 profiles, the following commands read the configured links. 
 ls -l "$HOME/.t3/codex-shared/AGENTS.md"
 ls -l "$HOME"/.t3/userdata/providers/antigravity/*/config/GEMINI.md
 ```
+
+## Verify assistant connections
+
+Every `--check` and `--update` now inspects the documented provider homes above,
+including every detected T3 Antigravity profile. A symbolic link must resolve to
+the live shared AGENTS.md, not a separate copy. A nonempty Codex
+`AGENTS.override.md` takes precedence and must itself link to the shared rules.
+Claude Code must have a standalone
+import pointing to the shared rules (or a direct symbolic link). Invalid or missing
+entry points in detected homes are reported and cause a nonzero exit; the installer
+never replaces instruction entry points. Missing provider homes are reported as
+not detected, not as verified. Custom provider homes outside the documented paths
+are not discovered by this check.
+
+```sh
+python3 "$HOME/.agents/agent-standards/install.py" --check
+```
+
+Read the per-assistant result and detected/verified count. The scheduled updater
+runs the same check even if no rules changed. Its log records any broken connection.
+### Runtime evidence without model calls
+
+The same checks report runtime evidence independently of the file links.
+
+- Codex and T3 Codex: inspect the newest modified local session rollout in
+  each documented home. Codex 0.180.0 persists model-visible instruction
+  state in `world_state` records. Compare the entire global instructions after
+  Codex trims surrounding whitespace, allowing its explicit project-doc separator.
+  Unlabeled extra instructions are not treated as an exact match. Old or
+  incomplete rules are reported separately. Sessions over 32 MiB or without
+  the supported state format are not attested. No transcript contents are
+  printed or saved by this check.
+- Claude Code: updates register an `InstructionsLoaded` command hook in
+  regular `~/.claude/settings.json`, preserving unrelated settings and hooks.
+  The original settings file is retained in a private `agent-standards-*`
+  directory beside it. A busy installer lock leaves settings unchanged and runtime evidence unavailable
+  until the next update. The hook writes only a SHA-256 hash and time to
+  `~/.agents/claude-instruction-load.json` when Claude reports loading the
+  shared file. This proves a load event and the file bytes at callback time,
+  not the exact model input. Symlinked settings, disabled hooks, or malformed
+  settings are not changed. Start a fresh Claude session to produce evidence.
+  To disable the hook, remove the installer command entry from
+  `hooks.InstructionsLoaded` and disable automatic updates first.
+- T3 Antigravity: no documented machine-readable instruction-load evidence
+  was found. Configuration is checked, but runtime is reported unsupported.
+
+The checks do not launch agents, make model calls, or prove obedience. Runtime
+pending, stale, unavailable or unsupported results are diagnostic: a running
+session can legitimately retain older instructions after an update. Start a
+fresh session and check again. Missing or incorrect instruction connections
+still cause a nonzero exit. Only the newest Codex recording and the last
+Claude callback are inspected, not every active session or custom provider home.
+
+Implementation references: [Codex 0.180.0 world state](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/context/world_state/agents_md.rs)
+and [Claude Code InstructionsLoaded](https://code.claude.com/docs/en/hooks#instructionsloaded).
 
 ## Check installed rules
 
@@ -128,7 +183,7 @@ After the [one-time upgrade](#one-time-upgrade), use the checkpoint-aware instal
 python3 "$HOME/.agents/agent-standards/install.py" --update
 ```
 
-A successful install prints the commit and destination. Start a fresh session and ask which rules govern a rename. The reviewer should flag unnecessary refactors while enforcing standards on all changed work.
+A successful install prints the commit and destination. Start a fresh session and allow the next scheduled check to report runtime evidence.
 
 For checkout errors, inspect `git -C "$HOME/.agents/agent-standards" status -sb` and preserve local work before retrying. The installer checks for direct edits before fetching. A successful update can advance the checkout even if a later file write fails.
 
@@ -137,8 +192,7 @@ For checkout errors, inspect `git -C "$HOME/.agents/agent-standards" status -sb`
 After completing installation and resolving any reported local edits, register the
 background updater once from your logged-in Mac. This first checks and updates the
 existing installation, validates the LaunchAgent with macOS, registers it and waits
-up to 60 seconds for a successful first scheduled run. It changes no client
-settings or private preferences. If the first run is unsuccessful or still running,
+up to 60 seconds for a successful first scheduled run. It preserves private preferences and registers the Claude audit hook when supported. If the first run is unsuccessful or still running,
 inspect its status and log; the registered job remains available.
 
 ```sh
@@ -146,8 +200,7 @@ python3 "$HOME/.agents/agent-standards/auto_update.py" --enable
 ```
 
 At login and every 15 minutes while the Mac is awake, launchd runs the existing
-checkpoint-aware installer with `--update`. All linked assistants receive the
-updated file. New sessions load the new instructions. If the upstream and local
+checkpoint-aware installer with `--update`. Linked assistants reference the updated file. Runtime evidence is checked when available. If the upstream and local
 sources are unchanged, the updater does not replace the instructions or create
 recovery backups. No model inference is involved.
 
