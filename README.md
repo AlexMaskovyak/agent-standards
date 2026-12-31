@@ -130,6 +130,44 @@ A successful install prints the commit and destination. Start a fresh session an
 
 For checkout errors, inspect `git -C "$HOME/.agents/agent-standards" status -sb` and preserve local work before retrying. The installer checks for direct edits before fetching. A successful update can advance the checkout even if a later file write fails.
 
+## Automatic updates on macOS
+
+After completing installation and resolving any reported local edits, register the
+background updater once from your logged-in Mac. This first checks and updates the
+existing installation, validates the LaunchAgent with macOS, registers it and waits
+up to 60 seconds for a successful first scheduled run. It changes no client
+settings or private preferences. If the first run is unsuccessful or still running,
+inspect its status and log; the registered job remains available.
+
+```sh
+python3 "$HOME/.agents/agent-standards/auto_update.py" --enable
+```
+
+At login and every 15 minutes while the Mac is awake, launchd runs the existing
+checkpoint-aware installer with `--update`. All linked assistants receive the
+updated file. New sessions load the new instructions. If the upstream and local
+sources are unchanged, the updater does not replace the instructions or create
+recovery backups. No model inference is involved.
+
+The job stops safely on local edits, a dirty checkout, or a Git failure and tries
+again on its next scheduled run. Check the log and launchd status locally:
+
+```sh
+python3 "$HOME/.agents/agent-standards/auto_update.py" --status
+tail -n 30 "$HOME/.agents/auto-update.log"
+```
+
+The log is private; do not paste its contents publicly. No credentials are prompted
+for during the background fetch. To stop automatic updates without interrupting
+an active run or changing installed rules:
+
+```sh
+python3 "$HOME/.agents/agent-standards/auto_update.py" --disable
+```
+
+On Linux, use the host's existing user scheduler to run the same `install.py --update`
+command periodically; this helper only registers macOS jobs.
+
 ## Concurrent changes
 
 Only one installer can publish files at a time. If another installer holds the lock, wait for it to finish and retry. Existing installations require atomic file exchange on macOS or Linux. If your system lacks this operation, the installer stops without replacing the active file.

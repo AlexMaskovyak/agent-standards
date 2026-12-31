@@ -115,6 +115,18 @@ class InstallationTests(unittest.TestCase):
         self.install()
         self.install("--check")
 
+    def test_update_does_not_replace_current_rules_or_create_recovery_backups(self) -> None:
+        """Polling an unchanged upstream must leave the installation and checkpoint untouched."""
+        self.install()
+        rules_inode = self.rules.stat().st_ino
+        original = self.state.read_bytes()
+        backups = set(self.directory.glob("install-*"))
+        self.install("--update")
+        self.assertEqual(self.rules.stat().st_ino, rules_inode, "Do not replace unchanged rules")
+        self.assertEqual(self.state.read_bytes(), original, "Do not refresh the checkpoint unnecessarily")
+        self.assertEqual(set(self.directory.glob("install-*")), backups, "Do not create recovery backups")
+        self.install("--check")
+
     def test_direct_edit_blocks_update_before_fetch_and_allows_recovery(self) -> None:
         """Preserve a direct edit and permit a later update after restoring the old rules."""
         self.install()
