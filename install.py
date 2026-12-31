@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -25,12 +26,17 @@ CHECKOUT = Path(__file__).resolve().parent
 RULES = Path.home() / ".agents" / "AGENTS.md"
 STATE = RULES.with_name("install-state.json")
 PRIVATE = RULES.with_name("personal.md")
+CLAUDE_RECEIPT = RULES.with_name("claude-instruction-load.json")
+MAX_ROLLOUT_BYTES = 32 * 1024 * 1024
 
 
 def main() -> None:
     """Check local rules or install a clean revision. Stop before updating if edits could be lost."""
     # Compare the installed file with the previous output before changing the checkout.
     options = parse_options()
+    if options.record_claude_load:
+        record_claude_load()
+        return
     clean_checkout()
     preferences = private_rules()
     revision = commit_id("HEAD")
@@ -53,7 +59,7 @@ def main() -> None:
         if checkpoint != expected:
             sys.exit("Local sources changed. Run install.py to install them.")
         print(f"Current at {revision}: {RULES}")
-        verify_agent_connections(Path.home(), RULES, contents)
+        verify_agent_connections(Path.home(), RULES, contents, configure_runtime=bool(options.update))
         return
 
     # Refresh the public source only after validating the old installation.
@@ -66,7 +72,7 @@ def main() -> None:
     # Periodic updates must not replace an already-current installation.
     if options.update and checkpoint == fingerprints(revision, standards, preferences, contents):
         print(f"Current at {revision}: {RULES}")
-        verify_agent_connections(Path.home(), RULES, contents)
+        verify_agent_connections(Path.home(), RULES, contents, configure_runtime=bool(options.update))
         return
 
     # Bind the checkpoint to exactly the bytes being installed.
@@ -74,7 +80,7 @@ def main() -> None:
     install_rules(contents, state, previous)
     print(f"Installed {revision} at {RULES}")
     if options.update:
-        verify_agent_connections(Path.home(), RULES, contents)
+        verify_agent_connections(Path.home(), RULES, contents, configure_runtime=bool(options.update))
 
 
 @dataclass(frozen=True)
@@ -84,15 +90,19 @@ class AgentConnection:
     name: str
     path: Path
     uses_import: bool = False
+    discovery_error: bool = False
 
 
-def verify_agent_connections(home: Path, rules: Path, expected_contents: bytes) -> None:
+def verify_agent_connections(
+    home: Path, rules: Path, expected_contents: bytes, configure_runtime: bool = False
+) -> None:
     """Report documented assistant entry points under home and fail on broken detected connections.
 
     rules is the shared AGENTS.md and expected_contents is the verified source content.
     Confirm the active file still matches before inspecting local settings, without
     invoking a model or changing any configuration. Missing provider homes are reported
-    as not detected; loaded instructions in live sessions are not attested.
+    as not detected. Inspect runtime evidence for connected assistants; configure_runtime
+    permits an idempotent Claude audit hook registration during updates only.
     """
     # Do not attest a connection to rules that changed after the install or check.
     active_rules_match = not rules.is_symlink() and rules.is_file() and rules.read_bytes() == expected_contents
@@ -105,25 +115,263 @@ def verify_agent_connections(home: Path, rules: Path, expected_contents: bytes) 
     verified = []
     problems = []
     for connection in connections:
-        if connection.uses_import:
+        if connection.discovery_error:
+            matches = False
+        elif connection.uses_import:
             matches = imports_shared_rules(connection.path, target)
         else:
             matches = links_to_shared_rules(connection.path, target)
         if matches:
             verified.append(connection.name)
             print(f"Assistant connection verified: {connection.name} ({connection.path})")
+            report_runtime(connection, expected_contents, configure_runtime)
         else:
             problems.append(connection.name)
-            requirement = "must contain a standalone import of" if connection.uses_import else "must be a symbolic link to"
-            print(f"Assistant connection needs attention: {connection.name}: {connection.path} {requirement} {target}")
+            if connection.discovery_error:
+                print(f"Assistant connection needs attention: {connection.name}: cannot enumerate {connection.path}")
+            else:
+                requirement = "must contain a standalone import of" if connection.uses_import else "must be a symbolic link to"
+                print(f"Assistant connection needs attention: {connection.name}: {connection.path} {requirement} {target}")
 
     # A missing provider home is not proof that the agent is absent or configured elsewhere.
     if not connections:
         print("No documented assistant homes detected. Connect assistants as described in README.md.")
     print(f"Verified {len(verified)} of {len(connections)} detected assistant connections. "
-          "Live session instruction loading is not verified.")
+          "Runtime evidence is reported separately; model obedience is not verified.")
     if problems:
         sys.exit("One or more detected assistant connections need attention. See README.md.")
+
+
+def report_runtime(connection: AgentConnection, expected_contents: bytes, configure_runtime: bool) -> None:
+    """Report available runtime evidence for a connected provider without exposing instruction text.
+
+    expected_contents is the installed file; configure_runtime permits registering the Claude
+    observation hook. Missing, stale or unsupported evidence is diagnostic, not a link failure.
+    """
+    # Codex persists its assembled instruction state; Claude emits a load notification.
+    try:
+        if connection.name in ("Codex", "T3 Codex"):
+            result = codex_runtime_status(connection.path.parent, expected_contents)
+        elif connection.uses_import:
+            result = claude_runtime_status(connection.path.parent, expected_contents, configure_runtime)
+        else:
+            result = "unsupported (no documented instruction-load evidence)"
+    except (OSError, UnicodeError, ValueError, RuntimeError):
+        result = "unavailable (could not inspect or configure local runtime evidence)"
+    print(f"Assistant runtime: {connection.name}: {result}")
+
+
+def codex_runtime_status(provider_home: Path, expected_contents: bytes) -> str:
+    """Compare the newest local Codex rollout's persisted AGENTS.md state with installed rules.
+
+    provider_home is the documented Codex home. Inspect only the latest modified regular
+    rollout under sessions/YYYY/MM/DD; never start Codex or print transcript content.
+    Large, unreadable or unsupported rollouts provide no attestation.
+    """
+    # Inspect one session per poll, not the entire historical conversation archive.
+    sessions = provider_home / "sessions"
+    candidates = sessions.glob("*/*/*/rollout-*.jsonl")
+    regular_rollouts = (path for path in candidates if not path.is_symlink() and path.is_file())
+    latest = max(regular_rollouts, key=lambda path: path.stat().st_mtime_ns, default=None)
+    if latest is None:
+        return "pending (no local session record)"
+    if latest.stat().st_size > MAX_ROLLOUT_BYTES:
+        return "unavailable (latest session exceeds inspection limit)"
+    instructions = latest_codex_instructions(latest)
+    if instructions is None:
+        return "pending (no supported instruction state in latest session)"
+
+    # Codex places global instructions before thread/project instructions.
+    expected = expected_contents.decode("utf-8")
+    valid_prefix = instructions == expected or instructions.startswith(expected + "\n\n")
+    if valid_prefix:
+        return "current (latest recorded session instruction state)"
+    return "stale or incomplete (latest recorded session; start a new session or check its context)"
+
+
+def latest_codex_instructions(rollout: Path) -> Optional[str]:
+    """Read Codex 0.180 world-state JSONL records and return the latest AGENTS.md text.
+
+    A full snapshot resets earlier state; a JSON merge patch updates only supplied fields.
+    Missing or malformed records cannot establish current evidence. A partially
+    written final record also leaves verification pending until the next poll.
+    """
+    instructions = None
+    # Parse only structured harness state, not prompts, assistant text or tool output.
+    with rollout.open("rb") as stream:
+        remaining = MAX_ROLLOUT_BYTES
+        while remaining:
+            line = stream.readline(remaining + 1)
+            if not line:
+                return instructions
+            remaining -= len(line)
+            if remaining < 0 or not line.endswith(b"\n"):
+                return None
+            record = json.loads(line)
+            if not isinstance(record, dict) or record.get("type") != "world_state":
+                continue
+            payload = record.get("payload")
+            if not isinstance(payload, dict):
+                return None
+            state = payload.get("state")
+            full = payload.get("full")
+            if not isinstance(state, dict) or not isinstance(full, bool):
+                return None
+            if full:
+                instructions = None
+            if "agents_md" in state:
+                section = state["agents_md"]
+                # JSON merge patches preserve text when only the directory changes.
+                if not isinstance(section, dict):
+                    instructions = None
+                elif "text" in section:
+                    text = section["text"]
+                    instructions = text if isinstance(text, str) else None
+    return None
+
+
+def claude_runtime_status(provider_home: Path, expected_contents: bytes, configure_runtime: bool) -> str:
+    """Report the last Claude instruction-load receipt and optionally register its audit hook.
+
+    The hook hashes the file at callback time, not the exact model input. A missing
+    receipt or one for different bytes is pending or stale, never a successful check.
+    """
+    # Register only on an update; --check never modifies client settings.
+    if not claude_hook_registered(provider_home, configure_runtime):
+        return "pending (instruction-load hook not registered; run --update)"
+    if not CLAUDE_RECEIPT.is_file() or CLAUDE_RECEIPT.is_symlink():
+        return "pending (no shared instruction-load event; start a new session)"
+    receipt = json.loads(CLAUDE_RECEIPT.read_bytes())
+    if not isinstance(receipt, dict):
+        return "unavailable (invalid instruction-load receipt)"
+    expected_hash = sha256(expected_contents).hexdigest()
+    if receipt.get("sha256") == expected_hash:
+        return "current file observed at load callback (not exact model input)"
+    return "stale (last load callback observed different file bytes)"
+
+
+def claude_hook_registered(provider_home: Path, configure_runtime: bool) -> bool:
+    """Check or append the managed Claude InstructionsLoaded hook in regular user settings.
+
+    Preserve other settings and hooks. Refuse symlinks, invalid JSON, disabled hooks
+    and concurrent edits. Only configure_runtime permits writing a private backup
+    and replacing settings. Return whether the exact command is registered.
+    """
+    settings = provider_home / "settings.json"
+    if provider_home.is_symlink() or settings.is_symlink():
+        return False
+    if settings.exists() and not settings.is_file():
+        return False
+    previous = settings.read_bytes() if settings.exists() else None
+    config = json.loads(previous) if previous is not None else {}
+    if not isinstance(config, dict) or config.get("disableAllHooks"):
+        return False
+    hooks = config.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        return False
+    entries = hooks.setdefault("InstructionsLoaded", [])
+    if not isinstance(entries, list):
+        return False
+
+    # The command runs the existing trusted installer checkout in isolated Python mode.
+    command = shlex.join([sys.executable, "-I", str(CHECKOUT / "install.py"), "--record-claude-load"])
+    hook = {"type": "command", "command": command}
+    entry = {"hooks": [hook]}
+    if any(claude_managed_hook(item) for item in entries):
+        return True
+    if not configure_runtime:
+        return False
+    entries.append(entry)
+    contents = (json.dumps(config, indent=2) + "\n").encode("utf-8")
+    save_claude_settings(settings, previous, contents)
+    return True
+
+
+def claude_managed_hook(entry: object) -> bool:
+    """Return whether an unconditional hook entry runs this checkout's recorder.
+
+    Accept a different Python executable so manual and scheduled checks do not
+    duplicate the same hook. Ignore malformed or conditional entries.
+    """
+    if not isinstance(entry, dict) or entry.get("matcher"):
+        return False
+    hooks = entry.get("hooks")
+    if not isinstance(hooks, list):
+        return False
+    for hook in hooks:
+        if not isinstance(hook, dict) or hook.get("type") != "command":
+            continue
+        command = hook.get("command")
+        if not isinstance(command, str):
+            continue
+        try:
+            arguments = shlex.split(command)
+        except ValueError:
+            continue
+        if arguments[1:] == ["-I", str(CHECKOUT / "install.py"), "--record-claude-load"]:
+            return True
+    return False
+
+
+def save_claude_settings(settings: Path, previous: Optional[bytes], contents: bytes) -> None:
+    """Create or update Claude settings with a private backup of any displaced file.
+
+    previous is the reviewed content or None for a new file. Preserve permissions
+    on existing settings and refuse concurrent changes before replacement.
+    """
+    # Stage in the settings directory so publication is atomic on its filesystem.
+    with installation_lock():
+        if settings.is_symlink() or (settings.read_bytes() if settings.exists() else None) != previous:
+            raise RuntimeError("Claude settings changed during hook registration.")
+        directory = Path(tempfile.mkdtemp(prefix="agent-standards-", dir=settings.parent))
+        pending = directory / settings.name
+        pending.touch(mode=0o600)
+        pending.write_bytes(contents)
+        if previous is None:
+            os.link(pending, settings)
+            pending.unlink()
+            directory.rmdir()
+            return
+        pending.chmod(stat.S_IMODE(settings.stat().st_mode))
+        exchange_rules(pending, settings)
+        if pending.is_symlink() or pending.read_bytes() != previous:
+            # Retain the displaced edit and report its private location for recovery.
+            print(f"Claude settings edit retained at {pending}; inspect both files.")
+            raise RuntimeError("Concurrent Claude settings edit retained in private backup.")
+        print(f"Previous Claude settings saved at {pending}")
+
+
+def record_claude_load() -> None:
+    """Record a local Claude InstructionsLoaded event for the installed rules, without logging text.
+
+    Claude supplies JSON on stdin. Ignore unrelated files and malformed events.
+    The receipt contains only a content hash and UTC callback time; publish it
+    atomically with owner-only permissions. No Git or model command is run.
+    """
+    event = json.load(sys.stdin)
+    if not isinstance(event, dict) or event.get("hook_event_name") != "InstructionsLoaded":
+        return
+    file_path = event.get("file_path")
+    if not isinstance(file_path, str) or not Path(file_path).is_absolute():
+        return
+    try:
+        matches = Path(file_path).resolve(strict=True) == RULES.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return
+    if not matches:
+        return
+
+    # Hash the shared file as observed by the callback, rather than saving its content.
+    with installation_lock():
+        receipt = {"sha256": sha256(RULES.read_bytes()).hexdigest(),
+                   "observed_at": datetime.now(timezone.utc).isoformat()}
+        with tempfile.NamedTemporaryFile(mode="w", dir=RULES.parent, delete=False) as pending:
+            json.dump(receipt, pending)
+            pending_path = Path(pending.name)
+        try:
+            pending_path.replace(CLAUDE_RECEIPT)
+        finally:
+            pending_path.unlink(missing_ok=True)
 
 
 def discover_agent_connections(home: Path) -> list[AgentConnection]:
@@ -150,7 +398,11 @@ def discover_agent_connections(home: Path) -> list[AgentConnection]:
     # Each Antigravity profile has its own configuration, so missing config files must be reported.
     profiles = home / ".t3" / "userdata" / "providers" / "antigravity"
     profiles_missing = not profiles.exists() and not profiles.is_symlink()
-    profile_candidates = [] if profiles_missing else list(profiles.iterdir())
+    try:
+        profile_candidates = [] if profiles_missing else list(profiles.iterdir())
+    except OSError:
+        detected.append(AgentConnection("T3 Antigravity", profiles, discovery_error=True))
+        return detected
     profile_homes = sorted(path for path in profile_candidates if path.is_dir() or path.is_symlink())
     if not profile_homes:
         print(f"Assistant profiles not detected: T3 Antigravity ({profiles})")
@@ -254,6 +506,7 @@ def parse_options() -> argparse.Namespace:
     modes.add_argument("--check", action="count", default=0, help="Check installed rules and detected assistant connections without writing or fetching.")
     modes.add_argument("--promote", action="store_true", help="Review active edits and approve source changes.")
     modes.add_argument("--recover", action="store_true", help="Review and rebuild installed rules with a private backup.")
+    modes.add_argument("--record-claude-load", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--dry-run", action="store_true", help="Preview promotion or recovery without writing or prompting.")
     options = parser.parse_args()
     supports_preview = options.promote or options.recover

@@ -293,7 +293,7 @@ install.git("-c", "credential.helper=", "-c", f"core.askPass={sys.argv[1]}", "cr
         # Verify the configured connections with the read-only command, then update the actual rules.
         output = self.install("--check")
         self.assertIn("Verified 5 of 5 detected assistant connections", output, "Verify every configured profile")
-        self.assertIn("Live session instruction loading is not verified", output, "Do not claim runtime attestation")
+        self.assertIn("Runtime evidence is reported separately", output, "Do not claim runtime attestation")
         self.publish("Check browser tests.\n")
         updated = self.install("--update")
 
@@ -316,7 +316,7 @@ install.git("-c", "credential.helper=", "-c", f"core.askPass={sys.argv[1]}", "cr
         for name in ("Codex", "Claude Code", "T3 Codex", "T3 Antigravity"):
             self.assertIn(f"not detected: {name}", output, f"Report {name} as undetected")
         self.assertIn("Verified 0 of 0 detected assistant connections", output, "Do not claim any connections")
-        self.assertIn("Live session instruction loading is not verified", output, "Do not claim runtime loading")
+        self.assertIn("Runtime evidence is reported separately", output, "Do not claim runtime loading")
 
     def test_check_rejects_broken_or_copied_assistant_connections(self) -> None:
         """A stale copy, missing profile file or commented import must not count as connected."""
@@ -386,7 +386,111 @@ install.git("-c", "credential.helper=", "-c", f"core.askPass={sys.argv[1]}", "cr
         profiles = self.home / ".t3" / "userdata" / "providers" / "antigravity"
         profiles.parent.mkdir(parents=True)
         profiles.write_text("Not a profile directory")
-        self.install("--check", succeeds=False)
+        codex = self.home / ".codex" / "AGENTS.md"
+        codex.parent.mkdir()
+        codex.symlink_to(self.rules)
+        output = self.install("--check", succeeds=False)
+        self.assertIn("Assistant connection verified: Codex", output, "Check other providers despite invalid root")
+        self.assertIn("Verified 1 of 2 detected assistant connections", output, "Count the discovery failure")
+
+    def test_codex_runtime_uses_latest_structured_world_state(self) -> None:
+        """Check both Codex homes without treating conversation text as instruction evidence."""
+        self.install()
+        for provider in (self.home / ".codex", self.home / ".t3" / "codex-shared"):
+            provider.mkdir(parents=True)
+            (provider / "AGENTS.md").symlink_to(self.rules)
+            sessions = provider / "sessions" / "2026" / "12" / "31"
+            sessions.mkdir(parents=True)
+            rollout = sessions / "rollout-test.jsonl"
+            current = self.rules.read_text()
+            records = [
+                {"type": "response_item", "payload": {"role": "user", "text": current}},
+                {"type": "world_state", "payload": {"full": True, "state": {"agents_md": {"text": "Old rules"}}}},
+            ]
+            rollout.write_text("".join(json.dumps(record) + "\n" for record in records))
+        output = self.install("--check")
+        self.assertIn("Assistant runtime: Codex: stale or incomplete", output, "Identify stale Codex state")
+        self.assertIn("Assistant runtime: T3 Codex: stale or incomplete", output, "Check T3 separately")
+        self.assertNotIn("Old rules", output, "Never print session contents")
+
+        # A matching patch supersedes the old state; unrelated patches preserve it.
+        for provider in (self.home / ".codex", self.home / ".t3" / "codex-shared"):
+            rollout = provider / "sessions" / "2026" / "12" / "31" / "rollout-test.jsonl"
+            with rollout.open("a") as stream:
+                for state in ({"agents_md": {"text": current + "\n\n--- project-doc ---\n\nProject rules"}}, {"tools": {}}, {"agents_md": {"directory": "/other"}}):
+                    stream.write(json.dumps({"type": "world_state", "payload": {"full": False, "state": state}}) + "\n")
+        output = self.install("--check")
+        self.assertIn("Assistant runtime: Codex: current", output, "Match complete global rules before project rules")
+        self.assertIn("Assistant runtime: T3 Codex: current", output, "Match T3 runtime state")
+        self.publish("Updated rules.\n")
+        output = self.install("--update")
+        self.assertIn("Assistant runtime: Codex: stale or incomplete", output, "Prior state is stale after publication")
+
+        # A full snapshot without instructions cannot inherit an earlier positive result.
+        with rollout.open("a") as stream:
+            stream.write(json.dumps({"type": "world_state", "payload": {"full": True, "state": {}}}) + "\n")
+        output = self.install("--check")
+        self.assertIn("Assistant runtime: T3 Codex: pending", output, "Reset prior state on full snapshots")
+
+    def test_claude_runtime_hook_is_registered_once_and_records_only_shared_hash(self) -> None:
+        """An update preserves existing settings and observes real hook input without model calls."""
+        self.install()
+        claude = self.home / ".claude"
+        claude.mkdir()
+        (claude / "CLAUDE.md").write_text("@../.agents/AGENTS.md\n")
+        settings = claude / "settings.json"
+        original = {"permissions": {"allow": ["Bash(git status)"]}, "hooks": {"Stop": []}}
+        settings.write_text(json.dumps(original))
+        output = self.install("--check")
+        self.assertIn("hook not registered", output, "Read-only checks do not register hooks")
+        self.assertEqual(json.loads(settings.read_text()), original, "Preserve settings on --check")
+
+        # The scheduled update installs exactly one hook and preserves unrelated configuration.
+        output = self.install("--update")
+        self.assertIn("no shared instruction-load event", output, "Do not claim evidence before load")
+        registered = settings.read_bytes()
+        config = json.loads(registered)
+        self.assertEqual(config["permissions"], original["permissions"], "Preserve user permissions")
+        self.assertEqual(config["hooks"]["Stop"], [], "Preserve existing hooks")
+        self.assertEqual(len(config["hooks"]["InstructionsLoaded"]), 1, "Register a single hook")
+        self.install("--update")
+        self.assertEqual(settings.read_bytes(), registered, "Repeated updates must not rewrite settings")
+
+        # Run the configured command with the native hook payload, not a model response.
+        command = config["hooks"]["InstructionsLoaded"][0]["hooks"][0]["command"]
+        receipt = self.directory / "claude-instruction-load.json"
+        unrelated = self.home / "unrelated.md"
+        unrelated.write_text("Other instructions")
+        for path in (unrelated, self.rules):
+            event = {"hook_event_name": "InstructionsLoaded", "file_path": str(path), "session_id": "synthetic"}
+            subprocess.run(command, shell=True, env=self.environment, input=json.dumps(event), text=True, check=True)
+            if path == unrelated:
+                self.assertFalse(receipt.exists(), "Ignore unrelated files")
+        saved = json.loads(receipt.read_text())
+        self.assertEqual(saved["sha256"], sha256(self.rules.read_bytes()).hexdigest(), "Record the current hash")
+        self.assertEqual(set(saved), {"sha256", "observed_at"}, "Do not retain private instructions or session data")
+        self.assertIn("current file observed at load callback", self.install("--check"), "Distinguish load evidence")
+        self.publish("Updated rules.\n")
+        self.assertIn("last load callback observed different file bytes", self.install("--update"), "Detect stale receipt")
+
+    def test_claude_runtime_respects_disabled_or_linked_settings(self) -> None:
+        """Do not rewrite user settings when hooks are disabled or managed by a symlink."""
+        self.install()
+        claude = self.home / ".claude"
+        claude.mkdir()
+        (claude / "CLAUDE.md").write_text("@../.agents/AGENTS.md\n")
+        settings = claude / "settings.json"
+        disabled = b'{"disableAllHooks": true}\n'
+        settings.write_bytes(disabled)
+        self.assertIn("hook not registered", self.install("--update"), "Respect disabled hooks")
+        self.assertEqual(settings.read_bytes(), disabled, "Do not enable hooks against user preferences")
+        settings.unlink()
+        original = self.home / "managed-settings.json"
+        original.write_text("{}")
+        settings.symlink_to(original)
+        self.assertIn("hook not registered", self.install("--update"), "Report unsupported linked settings")
+        self.assertTrue(settings.is_symlink(), "Preserve managed settings link")
+        self.assertEqual(original.read_text(), "{}", "Do not modify the link target")
 
     def test_update_does_not_replace_current_rules_or_create_recovery_backups(self) -> None:
         """Polling an unchanged upstream must leave the installation and checkpoint untouched."""
