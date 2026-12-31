@@ -295,7 +295,10 @@ def claude_managed_hook(entry: object) -> bool:
     the same recorder command. This checks configuration, not whether the executable
     will successfully run the hook. Ignore malformed or conditional entries.
     """
-    if not isinstance(entry, dict) or entry.get("matcher"):
+    if not isinstance(entry, dict):
+        return False
+    # Claude treats an omitted, empty or wildcard matcher as unconditional.
+    if entry.get("matcher") not in (None, "", "*", ".*", "^.*$"):
         return False
     hooks = entry.get("hooks")
     if not isinstance(hooks, list):

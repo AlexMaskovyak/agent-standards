@@ -504,6 +504,27 @@ install.git("-c", "credential.helper=", "-c", f"core.askPass={sys.argv[1]}", "cr
             self.assertEqual(settings.read_bytes(), original, "Preserve the registered hook and settings")
         self.assertFalse(list(claude.glob("agent-standards-*")), "Do not create redundant settings backups")
 
+    def test_claude_runtime_accepts_unconditional_wildcard_hook(self) -> None:
+        """Claude match-all syntax already registers the recorder for every load reason."""
+        self.install()
+        claude = self.home / ".claude"
+        claude.mkdir()
+        (claude / "CLAUDE.md").write_text("@../.agents/AGENTS.md\n")
+        command = shlex.join([sys.executable, "-I", str(self.checkout / "install.py"), "--record-claude-load"])
+        settings = claude / "settings.json"
+
+        # Wildcard forms match all load reasons, so no second hook is necessary.
+        for matcher in ("*", ".*", "^.*$"):
+            config = {"hooks": {"InstructionsLoaded": [
+                {"matcher": matcher, "hooks": [{"type": "command", "command": command}]}
+            ]}}
+            settings.write_text(json.dumps(config))
+            original = settings.read_bytes()
+            output = self.install("--update")
+            self.assertIn("no shared instruction-load event", output, "Recognize a match-all hook")
+            self.assertEqual(settings.read_bytes(), original, "Do not duplicate the wildcard recorder")
+        self.assertFalse(list(claude.glob("agent-standards-*")), "Do not create redundant settings backups")
+
     def test_runtime_hook_registration_contention_does_not_abort_connection_checks(self) -> None:
         """A busy installer lock must not prevent checking other connected providers."""
         self.install()
