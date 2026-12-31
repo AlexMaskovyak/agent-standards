@@ -117,11 +117,13 @@ class InstallationTests(unittest.TestCase):
 
     def test_recover_untracked_legacy_installation_with_backup(self) -> None:
         """Reconcile unmatched active rules only on approval; retain the originals privately."""
+        # Reproduce the reported missing-checkpoint installation with an unmatched local rule.
         original = b"Check regressions.\n\nUntracked local instruction.\n"
         self.rules.write_bytes(original)
         self.private.write_text("Use local tools.\n")
         expected = b"Check regressions.\n\nUse local tools.\n"
 
+        # A read-only preview must show the complete proposed change without writing anything.
         preview = self.install("--recover", "--dry-run")
         self.assertIn("-Untracked local instruction.", preview, "Show what will leave active rules")
         self.assertIn("+Use local tools.", preview, "Show what will enter active rules")
@@ -129,9 +131,13 @@ class InstallationTests(unittest.TestCase):
         self.assertFalse(self.state.exists(), "Preview must not create a checkpoint")
         self.assertEqual(list(self.directory.glob("recovery-*")), [], "Preview must not write backups")
 
+        # Refusing the proposed replacement leaves the original installation intact.
         self.install("--recover", succeeds=False, answer="cancel\n")
         self.assertEqual(self.rules.read_bytes(), original, "Cancellation must preserve rules")
         self.assertFalse(self.state.exists(), "Cancellation must not create a checkpoint")
+        self.assertEqual(list(self.directory.glob("recovery-*")), [], "Cancellation must not write backups")
+
+        # Approval installs only reviewed sources, while preserving the untracked version privately.
         self.install("--recover", answer="recover\n")
         self.install("--check")
         self.assertEqual(self.rules.read_bytes(), expected, "Install only reviewed source rules")
@@ -141,6 +147,7 @@ class InstallationTests(unittest.TestCase):
                          "Preserve private preferences")
         self.assertEqual(backup.stat().st_mode & 0o777, 0o700, "Keep recovery directory private")
 
+        # A subsequent real Git update must now work without needing another recovery.
         self.publish("Check browser tests.\n")
         self.install("--update")
         self.install("--check")
@@ -149,9 +156,14 @@ class InstallationTests(unittest.TestCase):
 
     def test_recover_invalid_checkpoint_and_missing_rules(self) -> None:
         """Back up invalid checkpoint bytes even when output is missing and rebuild from sources."""
+        # The recorded checkpoint is not interpretable and no generated rules remain.
         self.state.write_bytes(b"not valid JSON")
+
+        # Explicit recovery uses the source rather than relying on invalid metadata.
         self.install("--recover", answer="recover\n")
         self.install("--check")
+
+        # Preserve the invalid metadata verbatim and restore active rules.
         backup, = self.directory.glob("recovery-*")
         self.assertEqual((backup / "install-state.json").read_bytes(), b"not valid JSON",
                          "Preserve original malformed checkpoint")
@@ -159,23 +171,30 @@ class InstallationTests(unittest.TestCase):
 
     def test_recover_rejects_source_change_during_confirmation(self) -> None:
         """Reject a change to private preferences after displaying the recovery diff."""
+        # Simulate the user receiving a preview followed by an external source edit.
         self.rules.write_text("Untracked instruction.\n")
         self.private.write_text("Original preference.\n")
-        script = """
+        script = '''
 import install
 import sys
 
 class Approval:
-    def readline(self):
+    """Change private input while simulating the user's approval."""
+
+    def readline(self) -> str:
+        """Save a competing private edit and return the user's confirmation."""
         install.PRIVATE.write_text("Changed after preview.\\n")
         return "recover\\n"
 
 sys.stdin = Approval()
 sys.argv = ["install.py", "--recover"]
 install.main()
-"""
+'''
+        # Exercise the real recovery workflow with the competing write timed at confirmation.
         result = subprocess.run([sys.executable, "-B", "-c", script], cwd=self.checkout,
                                 env=self.environment, capture_output=True, text=True)
+
+        # No approved installation may be published based on stale private preferences.
         self.assertNotEqual(result.returncode, 0, "Do not approve different private inputs")
         self.assertEqual(self.rules.read_text(), "Untracked instruction.\n", "Preserve the active file")
         self.assertFalse(self.state.exists(), "Do not write a checkpoint for an unapproved recovery")

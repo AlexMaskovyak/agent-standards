@@ -84,7 +84,8 @@ def parse_options() -> argparse.Namespace:
     modes.add_argument("--recover", action="store_true", help="Review and rebuild installed rules with a private backup.")
     parser.add_argument("--dry-run", action="store_true", help="Preview promotion or recovery without writing or prompting.")
     options = parser.parse_args()
-    if options.dry_run and not (options.promote or options.recover):
+    supports_preview = options.promote or options.recover
+    if options.dry_run and not supports_preview:
         parser.error("--dry-run requires --promote or --recover")
     if max(options.update, options.check) > 1:
         parser.error("Specify each option only once.")
@@ -148,11 +149,15 @@ def promote(revision: str, sources: Sources, files: dict[Path, bytes], dry_run: 
 def recover(revision: str, sources: Sources, files: dict[Path, bytes], dry_run: bool) -> None:
     """Preview and rebuild from committed rules and current private preferences.
 
-    Do not interpret untracked edits as public or private. Require explicit approval
-    before replacing active rules or an invalid checkpoint; keep exact old bytes.
+    revision identifies the reviewed commit; sources contains its public rules and current
+    private bytes; files contains any existing rules and checkpoint bytes. dry_run only
+    displays the preview. Otherwise, require explicit approval before writing.
     """
+    # Recovery backups must never be written inside the public checkout.
     if RULES.parent.resolve().is_relative_to(CHECKOUT):
         sys.exit("Keep the private rules directory outside the public checkout.")
+
+    # Show the exact replacement, including any existing instructions that will be omitted.
     contents = combined_rules(sources.public, sources.private)
     active = files.get(RULES, b"")
     print(f"Recovering from committed rules at {revision} and {PRIVATE} (if present).")
@@ -172,41 +177,76 @@ def recover(revision: str, sources: Sources, files: dict[Path, bytes], dry_run: 
 
 
 def apply_recovery(revision: str, sources: Sources, files: dict[Path, bytes], contents: bytes) -> None:
-    """Back up reviewed inputs, publish the recovered installation and verify its checkpoint.
+    """Install the approved contents and verify the recovered checkpoint under the writer lock.
 
-    Refuse concurrent changes and preserve the existing publication mechanism, including
-    atomic exchange of installed rules and retention of their displaced inode.
+    revision and sources identify the reviewed inputs; files records original rules and
+    checkpoint bytes, including invalid metadata. Stop on concurrent changes, preserve
+    originals and publish through the existing atomic installation mechanism.
     """
+    # Hold the same lock used by normal installs through backup, replacement and verification.
     RULES.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with installation_lock():
-        clean_checkout()
-        if local_files() != files or commit_id("HEAD") != revision or private_rules() != sources.private:
-            sys.exit("Installation or sources changed during recovery review. Preview again.")
+        require_recovery_inputs(revision, sources, files)
+        backup = save_recovery_backup(files, sources.private)
+        require_recovery_inputs(revision, sources, files)
 
-        # Retain exact original metadata, even if malformed, and private preferences.
-        backup = Path(tempfile.mkdtemp(prefix="recovery-", dir=RULES.parent))
-        print(f"Private recovery backup: {backup}", flush=True)
-        originals = dict(files)
-        if sources.private:
-            originals[PRIVATE] = sources.private
-        for path, original in originals.items():
-            saved = backup / path.name
-            saved.touch(mode=0o600, exist_ok=False)
-            saved.write_bytes(original)
-
-        # Recheck after backing up, before the existing atomic publication step.
-        if local_files() != files or commit_id("HEAD") != revision or private_rules() != sources.private:
-            sys.exit("Installation or sources changed during backup. Preserve the backup and retry.")
+        # Reuse normal publication, which also preserves the displaced file's inode.
         state = installation_state(revision, sources, contents)
         publish_rules(contents, state, files.get(RULES))
+        verify_recovery(revision, sources, contents, backup)
 
-        # Verify the actual installed state against the approved bytes and revision.
-        installed = local_files()
-        expected = fingerprints(revision, sources.public, sources.private, contents)
-        if (installed.get(RULES) != contents or verified_checkpoint(installed, contents) != expected
-                or commit_id("HEAD") != revision or private_rules() != sources.private):
-            sys.exit(f"Recovery verification failed. Preserve {backup} and inspect the current sources.")
-        print(f"Current at {revision}: {RULES}")
+
+def require_recovery_inputs(revision: str, sources: Sources, files: dict[Path, bytes]) -> None:
+    """Require the original reviewed revision, private source and active files to remain unchanged.
+
+    Stop without publishing if the checkout becomes dirty or any reviewed input changes.
+    """
+    # A clean worktree and matching inputs are required before and after creating a backup.
+    clean_checkout()
+    files_changed = local_files() != files
+    revision_changed = commit_id("HEAD") != revision
+    private_source_changed = private_rules() != sources.private
+    if files_changed or revision_changed or private_source_changed:
+        sys.exit("Installation or sources changed during recovery review. Preview again.")
+
+
+def save_recovery_backup(files: dict[Path, bytes], preferences: bytes) -> Path:
+    """Save exact original rules and checkpoint bytes plus existing private preferences.
+
+    files may omit missing originals; preferences is empty if no private file exists.
+    Return the owner-only backup directory. Fail without changing the installation if
+    any backup write fails.
+    """
+    # Keep even malformed checkpoint bytes for later inspection and preserve private preferences.
+    backup = Path(tempfile.mkdtemp(prefix="recovery-", dir=RULES.parent))
+    print(f"Private recovery backup: {backup}", flush=True)
+    originals = dict(files)
+    if preferences:
+        originals[PRIVATE] = preferences
+    for path, original in originals.items():
+        saved = backup / path.name
+        saved.touch(mode=0o600, exist_ok=False)
+        saved.write_bytes(original)
+    return backup
+
+
+def verify_recovery(revision: str, sources: Sources, contents: bytes, backup: Path) -> None:
+    """Verify installed rules, checkpoint and current sources against the approved replacement.
+
+    revision, sources and contents describe the expected installation. Report the backup
+    directory on verification failure, and print Current only after all checks pass.
+    """
+    # Check persisted bytes and checkpoint, then ensure the sources still match the approval.
+    installed = local_files()
+    expected = fingerprints(revision, sources.public, sources.private, contents)
+    rules_match = installed.get(RULES) == contents
+    checkpoint_matches = verified_checkpoint(installed, contents) == expected
+    revision_matches = commit_id("HEAD") == revision
+    private_source_matches = private_rules() == sources.private
+    recovery_matches = rules_match and checkpoint_matches and revision_matches and private_source_matches
+    if not recovery_matches:
+        sys.exit(f"Recovery verification failed. Preserve {backup} and inspect the current sources.")
+    print(f"Current at {revision}: {RULES}")
 
 
 def installed_sources(raw: bytes, saved: dict[str, str], current: Sources) -> Sources:
