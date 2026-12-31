@@ -326,7 +326,7 @@ def save_claude_settings(settings: Path, previous: Optional[bytes], contents: by
     on existing settings and refuse concurrent changes before replacement.
     """
     # Stage in the settings directory so publication is atomic on its filesystem.
-    with installation_lock():
+    with installation_lock(runtime_observation=True):
         if settings.is_symlink() or (settings.read_bytes() if settings.exists() else None) != previous:
             raise RuntimeError("Claude settings changed during hook registration.")
         directory = Path(tempfile.mkdtemp(prefix="agent-standards-", dir=settings.parent))
@@ -371,16 +371,20 @@ def record_claude_load() -> None:
         return
 
     # Hash the shared file as observed by the callback, rather than saving its content.
-    with installation_lock():
-        receipt = {"sha256": sha256(RULES.read_bytes()).hexdigest(),
-                   "observed_at": datetime.now(timezone.utc).isoformat()}
-        with tempfile.NamedTemporaryFile(mode="w", dir=RULES.parent, delete=False) as pending:
-            json.dump(receipt, pending)
-            pending_path = Path(pending.name)
-        try:
-            pending_path.replace(CLAUDE_RECEIPT)
-        finally:
-            pending_path.unlink(missing_ok=True)
+    try:
+        with installation_lock(runtime_observation=True):
+            receipt = {"sha256": sha256(RULES.read_bytes()).hexdigest(),
+                       "observed_at": datetime.now(timezone.utc).isoformat()}
+            with tempfile.NamedTemporaryFile(mode="w", dir=RULES.parent, delete=False) as pending:
+                json.dump(receipt, pending)
+                pending_path = Path(pending.name)
+            try:
+                pending_path.replace(CLAUDE_RECEIPT)
+            finally:
+                pending_path.unlink(missing_ok=True)
+    except RuntimeError:
+        # A concurrent rules publication makes this observation inconclusive.
+        return
 
 
 def discover_agent_connections(home: Path) -> list[AgentConnection]:
@@ -1040,13 +1044,19 @@ def install_rules(contents: bytes, state: dict[str, str], previous: dict[Path, b
 
 
 @contextmanager
-def installation_lock() -> Iterator[None]:
-    """Hold the per-user writer lock until exit. Reject overlapping writers without waiting."""
+def installation_lock(runtime_observation: bool = False) -> Iterator[None]:
+    """Hold the per-user writer lock until exit; reject overlapping writers without waiting.
+
+    A runtime_observation caller can report contention as unavailable instead of
+    terminating the installer. Other callers retain the existing fatal refusal.
+    """
     directory = os.open(RULES.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         try:
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            if runtime_observation:
+                raise RuntimeError("Another installer is writing rules. Retry after it finishes.")
             sys.exit("Another installer is writing rules. Retry after it finishes.")
         yield
     finally:

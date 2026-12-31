@@ -482,6 +482,29 @@ install.git("-c", "credential.helper=", "-c", f"core.askPass={sys.argv[1]}", "cr
         self.publish("Updated rules.\n")
         self.assertIn("last load callback observed different file bytes", self.install("--update"), "Detect stale receipt")
 
+    def test_runtime_hook_registration_contention_does_not_abort_connection_checks(self) -> None:
+        """A busy installer lock must not prevent checking other connected providers."""
+        self.install()
+        claude = self.home / ".claude"
+        claude.mkdir()
+        (claude / "CLAUDE.md").write_text("@../.agents/AGENTS.md\n")
+        t3 = self.home / ".t3" / "codex-shared"
+        t3.mkdir(parents=True)
+        (t3 / "AGENTS.md").symlink_to(self.rules)
+
+        # Simulate a concurrent writer during an unchanged scheduled update.
+        directory = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            output = self.install("--update")
+        finally:
+            os.close(directory)
+        self.assertIn("Assistant runtime: Claude Code: unavailable", output, "Report contention separately")
+        self.assertIn("Assistant connection verified: T3 Codex", output, "Continue other provider checks")
+        self.assertIn("Verified 2 of 2 detected assistant connections", output, "Report complete link checks")
+        self.assertFalse((claude / "settings.json").exists(), "Do not write settings while the lock is busy")
+        self.assertIn("no shared instruction-load event", self.install("--update"), "Register on the next poll")
+
     def test_claude_runtime_respects_disabled_or_linked_settings(self) -> None:
         """Do not rewrite user settings when hooks are disabled or managed by a symlink."""
         self.install()

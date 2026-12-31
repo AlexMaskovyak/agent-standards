@@ -89,7 +89,8 @@ The same checks report runtime evidence independently of the file links.
 - Claude Code: updates register an `InstructionsLoaded` command hook in
   regular `~/.claude/settings.json`, preserving unrelated settings and hooks.
   The original settings file is retained in a private `agent-standards-*`
-  directory beside it. The hook writes only a SHA-256 hash and time to
+  directory beside it. A busy installer lock leaves settings unchanged and runtime evidence unavailable
+  until the next update. The hook writes only a SHA-256 hash and time to
   `~/.agents/claude-instruction-load.json` when Claude reports loading the
   shared file. This proves a load event and the file bytes at callback time,
   not the exact model input. Symlinked settings, disabled hooks, or malformed
