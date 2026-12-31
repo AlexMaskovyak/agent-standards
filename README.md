@@ -134,8 +134,10 @@ For checkout errors, inspect `git -C "$HOME/.agents/agent-standards" status -sb`
 
 After completing installation and resolving any reported local edits, register the
 background updater once from your logged-in Mac. This first checks and updates the
-existing installation, then registers a macOS LaunchAgent. It changes no client
-settings or private preferences.
+existing installation, validates the LaunchAgent with macOS, registers it and waits
+up to 60 seconds for a successful first scheduled run. It changes no client
+settings or private preferences. If the first run is unsuccessful or still running,
+inspect its status and log; the registered job remains available.
 
 ```sh
 python3 "$HOME/.agents/agent-standards/auto_update.py" --enable
@@ -156,8 +158,8 @@ tail -n 30 "$HOME/.agents/auto-update.log"
 ```
 
 The log is private; do not paste its contents publicly. No credentials are prompted
-for during the background fetch. To stop automatic updates without changing the
-installed rules:
+for during the background fetch. To stop automatic updates without interrupting
+an active run or changing installed rules:
 
 ```sh
 python3 "$HOME/.agents/agent-standards/auto_update.py" --disable
