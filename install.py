@@ -143,14 +143,14 @@ def sync_configured_skills(apply: bool) -> None:
             with installation_lock():
                 clean_checkout()
                 skillshare(protected_skillshare_command(binary, read_only=False), "sync", "--json")
-        # Native diff reports drift even when its exit code is successful.
-        results = json.loads(skillshare(query, "diff", "--json"))["targets"]
-        for target in results:
-            empty_source = any(item["name"] == "(empty source folder)" for item in target["items"])
-            if not target["synced"] or empty_source:
+        # Native diff also includes agent definitions; verify only what skills-only sync manages.
+        results = {target["name"]: target for target in json.loads(skillshare(query, "diff", "--json"))["targets"]}
+        for target in targets:
+            result = results[target["name"]]
+            drift = any(item["kind"] == "skill" and (item["is_sync"] or item["action"] == "skip")
+                        for item in result["items"])
+            if result.get("error") or drift:
                 sys.exit(f"Skillshare target {target['name']} needs attention; see README.md for native troubleshooting.")
-        if not results:
-            sys.exit("Skillshare did not report any configured skill targets. See README.md.")
         print("Skillshare verified configured skill targets.")
     except (OSError, ValueError, KeyError, TypeError) as error:
         sys.exit(f"Skillshare needs attention: {error}")

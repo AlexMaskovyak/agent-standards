@@ -218,6 +218,30 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual((backup / "SKILL.md").read_text(), "Collected behavior.\n", "Preserve the deliberate backup")
         self.assertEqual(linked.read_text(), "Proposed correction.\n", "Preserve the reviewed edit")
 
+    def test_skillshare_checks_skill_drift_without_synchronizing_agent_definitions(self) -> None:
+        """Native agent definition drift must not block an otherwise converged skills-only update or check."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        agent = self.upstream / "agents" / "example.md"
+        agent.parent.mkdir()
+        agent.write_text("---\nname: example\ndescription: Test agent definition\n---\nLocal agent.\n")
+        self.git("-C", str(self.upstream), "add", "agents")
+        self.publish("Check regressions.\n")
+        claude = self.home / ".claude"
+        self.configure_skillshare(("claude", claude / "skills"))
+        (claude / "CLAUDE.md").write_text("@../.agents/AGENTS.md\n")
+
+        # Synchronize skills while leaving native agent definitions untouched, even if their diff has drift.
+        self.install("--update")
+        self.install("--check")
+        installed = claude / "skills" / source.name
+        self.assertEqual(installed.resolve(strict=True), source, "Connect the canonical skill")
+        self.assertFalse((claude / "agents" / agent.name).exists(), "Do not synchronize the unrelated agent definition")
+
+        # A missing skill is still actionable drift, and checking must not repair it.
+        installed.unlink()
+        self.install("--check", succeeds=False)
+        self.assertFalse(installed.exists(), "Leave the missing skill untouched during checking")
+
     def test_skillshare_missing_registered_target_requires_native_removal(self) -> None:
         """Reject missing target directories without recreating or unregistering them automatically."""
         source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
