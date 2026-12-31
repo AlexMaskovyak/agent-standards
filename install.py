@@ -59,6 +59,11 @@ def main() -> None:
         standards = public_rules(revision)
         contents = combined_rules(standards, preferences)
 
+    # Periodic updates must not replace an already-current installation.
+    if options.update and checkpoint == fingerprints(revision, standards, preferences, contents):
+        print(f"Current at {revision}: {RULES}")
+        return
+
     # Bind the checkpoint to exactly the bytes being installed.
     state = installation_state(revision, Sources(standards, preferences), contents)
     install_rules(contents, state, previous)
