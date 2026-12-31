@@ -158,25 +158,33 @@ def sync_managed_skills(revision: str, apply: bool) -> bool:
     return valid and discovery_complete
 
 
-def read_only_skillshare_command(binary: str) -> list[str]:
+def protected_skillshare_command(binary: str, read_only: bool) -> list[str]:
     """Return a write-protected command prefix for the resolved Skillshare binary.
 
-    Keep the original home, config and source paths visible so native checks
-    see actual connections. Raise OSError if write protection is unavailable.
+    read_only blocks all filesystem writes during inspection; otherwise allow
+    native configuration and target mutations while protecting the checkout.
+    Keep real paths visible. Raise OSError if protection is unavailable.
     """
     # Even native status/diff can migrate configuration and write operation logs.
     if sys.platform == "darwin":
         sandbox = shutil.which("sandbox-exec")
         if sandbox:
-            profile = '(version 1)(allow default)(deny file-write*)(allow file-write* (literal "/dev/null"))'
-            return [sandbox, "-p", profile, binary]
-        raise OSError("Read-only Skillshare verification requires macOS sandbox-exec.")
+            if read_only:
+                profile = '(version 1)(allow default)(deny file-write*)(allow file-write* (literal "/dev/null"))'
+                return [sandbox, "-p", profile, binary]
+            profile = '(version 1)(allow default)(deny file-write* (subpath (param "CHECKOUT")))'
+            return [sandbox, "-D", f"CHECKOUT={CHECKOUT}", "-p", profile, binary]
+        raise OSError("Skillshare write protection requires macOS sandbox-exec.")
     if sys.platform.startswith("linux"):
         sandbox = shutil.which("bwrap")
         if sandbox:
-            return [sandbox, "--ro-bind", "/", "/", "--dev", "/dev", "--unshare-pid", "--proc", "/proc", "--", binary]
-        raise OSError("Read-only Skillshare verification requires bubblewrap (bwrap) on Linux.")
-    raise OSError("Read-only Skillshare verification requires macOS or Linux write protection.")
+            if read_only:
+                mounts = ["--ro-bind", "/", "/"]
+            else:
+                mounts = ["--bind", "/", "/", "--ro-bind", str(CHECKOUT), str(CHECKOUT)]
+            return [sandbox, *mounts, "--dev", "/dev", "--unshare-pid", "--proc", "/proc", "--", binary]
+        raise OSError("Skillshare write protection requires Bubblewrap (bwrap) on Linux.")
+    raise OSError("Skillshare requires macOS or Linux write protection.")
 
 
 def skillshare(command: list[str], *arguments: str) -> bytes:
@@ -220,8 +228,9 @@ def reconcile_skillshare(
     """
     # Initialize only an absent config; do not import provider-local files or create a nested repo.
     try:
-        query_command = read_only_skillshare_command(binary)
-        write_command = [binary]
+        query_command = protected_skillshare_command(binary, read_only=True)
+        # Even authorized native operations cannot migrate local metadata into the public Git source.
+        write_command = protected_skillshare_command(binary, read_only=False)
         config_exists = config.exists() or config.is_symlink()
         if not config_exists:
             if not apply:
@@ -386,7 +395,7 @@ def verify_skillshare_diff(
     for target in results:
         retained_empty = any(item["name"] == "(empty source folder)" for item in target["items"])
         if not target["synced"] or retained_empty:
-            print(f"Managed skills need attention: {target['name']}; run skillshare diff -g.")
+            print(f"Managed skills need attention: {target['name']}; see README.md for native troubleshooting.")
             valid = False
     # Native diff can report convergence even if per-skill routing excludes a global target.
     # Require an actual managed count for each required directory, not just a matching local copy.

@@ -303,6 +303,54 @@ class InstallationTests(unittest.TestCase):
                 self.assertFalse((foreign_source / registry.name).exists(), "Never write into the foreign source")
                 self.assertFalse((target / foreign_skill.parent.name).exists(), "Never synchronize foreign targets")
 
+    def test_skill_update_preserves_legacy_registry_outside_canonical_checkout(self) -> None:
+        """Adding a new provider must not move Skillshare's local registry into the public repository."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        self.install("--update")
+        config = self.home / ".config" / "skillshare" / "config.yaml"
+        registry = config.with_name("registry.yaml")
+        registry.write_text("skills:\n  - name: frontend-testing\n    source: local/synthetic-helper\n")
+        original_registry = registry.read_bytes()
+        claude = self.home / ".claude" / "CLAUDE.md"
+        claude.parent.mkdir()
+        claude.write_text("@../.agents/AGENTS.md\n")
+        installed = claude.parent / "skills" / source.name
+
+        # Reconcile a missing target through native configuration and sync operations.
+        self.install("--update")
+        self.assertFalse((self.checkout / registry.name).exists(), "Never migrate a registry into the checkout")
+        self.assertTrue(registry.is_file(), "Keep the local registry outside the public repository")
+        self.assertEqual(registry.read_bytes(), original_registry, "Preserve locally recorded registry metadata")
+        self.assertEqual(installed.resolve(strict=True), source, "Publish the skill to the newly detected provider")
+
+        # A second verification must see a clean canonical checkout and the newly connected provider.
+        self.install("--check")
+        status = subprocess.check_output(["git", "status", "--porcelain"], cwd=self.checkout,
+                                         env=self.environment)
+        self.assertEqual(status, b"", "Native synchronization must leave the public checkout clean")
+        self.assertEqual(registry.read_bytes(), original_registry, "Checking must preserve local metadata")
+
+    def test_skill_update_migrates_embedded_registry_metadata_only_to_local_configuration(self) -> None:
+        """Legacy metadata embedded in configuration must remain local during native synchronization."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        self.install("--update")
+        config = self.home / ".config" / "skillshare" / "config.yaml"
+        metadata_source = "local/synthetic-helper"
+        with config.open("a") as settings:
+            settings.write(f"\nskills:\n  - name: {source.name}\n    source: {metadata_source}\n")
+        registry = config.with_name("registry.yaml")
+
+        # Native migration may reorganize the local configuration but must not publish old metadata.
+        self.install("--update")
+        self.assertFalse((self.checkout / registry.name).exists(), "Never write migrated metadata to the checkout")
+        self.assertTrue(registry.is_file(), "Preserve embedded metadata in the local registry")
+        migrated = registry.read_text()
+        self.assertIn(f"name: {source.name}", migrated, "Preserve the legacy skill name")
+        self.assertIn(f"source: {metadata_source}", migrated, "Preserve the legacy recorded skill source")
+        self.assertNotIn(f"source: {metadata_source}", config.read_text(), "Native migration should remove embedded metadata")
+        self.install("--check")
+        self.assertEqual(registry.read_text(), migrated, "Read-only checking must preserve migrated metadata")
+
     def test_skill_removed_profile_is_not_recreated_by_scheduled_updates(self) -> None:
         """Retire the installer-registered native target when a T3 profile is removed."""
         source = self.publish_skill("frontend-testing", "Canonical behavior.\n")

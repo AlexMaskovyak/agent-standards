@@ -90,8 +90,12 @@ registered projects, so the installer refuses a configuration with registered
 projects rather than modifying project files from a global scheduled job.
 
 Unrelated local skills are preserved and same-name conflicts are reported
-by Skillshare. Inspect the conflict with `skillshare diff -g`; choose how to
-reconcile it before retrying. The installer never runs `sync --force`.
+by Skillshare. Use the installer's `--check` for read-only verification.
+For more detail, `skillshare diff -g` is a native troubleshooting command;
+it can migrate old configuration, registry files and operation logs outside
+the installer's protections. Review legacy metadata before running it, and
+choose how to reconcile conflicts before retrying. The installer never runs
+`sync --force`.
 Skillshare normally retires managed skills removed from a nonempty source;
 if the last skill is removed it deliberately preserves the old targets to
 protect against an unavailable source. The check reports this condition
@@ -135,8 +139,6 @@ instruction/runtime connection checks are unchanged.
 
 ```sh
 python3 "$HOME/.agents/agent-standards/install.py" --check
-skillshare status -g
-skillshare diff -g
 python3 "$HOME/.agents/agent-standards/auto_update.py" --status
 ```
 
@@ -147,7 +149,9 @@ protection is unavailable or cannot start, verification fails rather than
 running a potentially writing command. This prevents even Skillshare's
 automatic configuration migrations and operation logs during checks and
 before accepting an existing configuration for an update. Authorized native
-initialization, target configuration and synchronization still permit writes.
+initialization, target configuration and synchronization permit writes outside
+the canonical checkout only. For example, legacy Skillshare registry metadata
+may be migrated to a local configuration file, but not into the Git repository.
 
 The check fails on missing targets, canonical source drift,
 unresolved Skillshare differences, or a canonical skill excluded by per-skill
@@ -163,7 +167,9 @@ installation checkout; return to main before install or check.
 ### Contribute skills
 
 Use Skillshare's native collection preview to identify locally authored
-skills rather than building a second collection tool:
+skills rather than building a second collection tool. Direct Skillshare
+commands, even previews, can perform legacy migrations; run them as part of
+an intentional review workflow, not as the read-only installation check:
 
 ```sh
 skillshare collect --all --dry-run -g
