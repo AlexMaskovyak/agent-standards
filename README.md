@@ -10,13 +10,13 @@ Run these commands from the checkout root. Preview local edits before installing
 
 | Command | Effect |
 | --- | --- |
-| `python3 install.py --check` | Verify local rules and detected assistant connections without fetching or writing. |
+| `python3 install.py --check` | Verify local rules, managed skills and detected assistant connections without fetching or writing. |
 | `python3 install.py --promote --dry-run` | Preview public and private edits without writing. |
 | `python3 install.py --promote` | Apply approved edits to their sources or record a completed public commit. |
-| `python3 install.py` | Install committed rules and private preferences locally. |
+| `python3 install.py` | Install committed rules, private preferences and managed skill links locally. |
 | `python3 install.py --recover --dry-run` | Preview recovery without writing, fetching or prompting. |
 | `python3 install.py --recover` | Back up and rebuild a damaged or untracked installation after explicit approval. |
-| `python3 install.py --update` | Fetch and install upstream rules. Read [One-time upgrade](#one-time-upgrade) first. |
+| `python3 install.py --update` | Fetch and install upstream rules and skills. Read [One-time upgrade](#one-time-upgrade) first. |
 
 ## Install on macOS or Linux
 
@@ -54,6 +54,64 @@ If you use these T3 profiles, the following commands read the configured links. 
 ls -l "$HOME/.t3/codex-shared/AGENTS.md"
 ls -l "$HOME"/.t3/userdata/providers/antigravity/*/config/GEMINI.md
 ```
+
+## Managed skills
+
+The canonical, provider-independent skills live in [skills/](skills/) in this
+repository. Each skill has a directory with a `SKILL.md` and may contain
+tracked scripts or references. The frontend regression testing skill is
+available without a ChatGPT account, plugin or model call.
+
+Normal installation, recovery and `--update` connect committed skills to the
+following documented global skill discovery directories:
+
+| Assistant | Location |
+| --- | --- |
+| Codex (CLI and local desktop), T3 Codex | `~/.agents/skills/` (shared) |
+| Claude Code, T3 Claude using the same home | `~/.claude/skills/` |
+| Antigravity, if native Gemini or T3 Antigravity is detected | `~/.gemini/config/skills/` |
+| Each detected T3 Antigravity profile | `~/.t3/userdata/providers/antigravity/<profile>/config/skills/` |
+
+Each managed skill is a directory symlink to its canonical checkout directory.
+Unrelated installed skills are untouched. A same-name unmanaged directory or
+incorrect link is reported, never overwritten. Inspect and preserve it outside
+the discovery directory before retrying if you want the canonical skill to
+take precedence. The installer repairs missing managed links and retires only
+exact links to removed canonical skills. Symlinked discovery roots that
+resolve inside home and do not overlap the checkout are supported, including
+T3 profiles sharing the native Gemini root.
+
+The existing 15-minute macOS updater fetches skills and standards together,
+including additions, removals and newly detected profiles, even when the rules
+have not changed. There is no separate service. An older already-running
+installer may need the next scheduled run after fetching this release to
+create the links. Use the same command to check skills and rules:
+
+```sh
+python3 "$HOME/.agents/agent-standards/install.py" --check
+```
+
+Check is read-only and reports a nonzero exit for missing or incorrect managed
+links, unsafe roots or source drift. The installer checks the committed source
+inventory and refuses a dirty checkout; no unrelated skills are compared,
+copied or deleted. Because the symlinks point at the live checkout, do not
+edit or switch branches there: use a separate development checkout or worktree
+and merge changes to main. Existing links immediately expose checkout changes,
+including local edits or invalid updates before the installer can detect them.
+New links are created during reconciliation. This is deliberate: skills need no
+private overlay or generated copies like AGENTS.md.
+
+These checks verify the listed local filesystem discovery paths, not that a running model
+actually activated a skill. Restart or open a new local agent session to
+refresh cached skill inventories if needed. Custom provider homes, remote
+hosts and hosted ChatGPT skill copies are outside this local installer's
+authority. A project skill or higher-priority provider-specific skill with the
+same name can shadow a managed skill (for Antigravity, e.g.
+`~/.gemini/antigravity-cli/skills/` or `~/.gemini/skills/`); these alternate
+roots are not managed by this installer. For Codex skill discovery see
+[Codex skills](https://developers.openai.com/codex/skills/); for Claude see
+[Claude Code skills](https://code.claude.com/docs/en/skills);
+for Antigravity see [Antigravity skills](https://antigravity.google/docs/skills/).
 
 ## Verify assistant connections
 

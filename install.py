@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install committed agent rules and optional private instructions for the current user."""
+"""Install committed agent rules, optional private instructions and managed skills for the current user."""
 
 import argparse
 from base64 import b64decode, b64encode
@@ -48,6 +48,8 @@ def main() -> None:
         return
     if options.recover:
         recover(revision, Sources(standards, preferences), previous, options.dry_run)
+        if not options.dry_run:
+            require_managed_skills(sync_managed_skills(revision, apply=True))
         return
     checkpoint = verified_checkpoint(previous, contents)
 
@@ -59,7 +61,7 @@ def main() -> None:
         if checkpoint != expected:
             sys.exit("Local sources changed. Run install.py to install them.")
         print(f"Current at {revision}: {RULES}")
-        verify_agent_connections(Path.home(), RULES, contents, configure_runtime=bool(options.update))
+        verify_installation(revision, contents, apply=False)
         return
 
     # Refresh the public source only after validating the old installation.
@@ -72,7 +74,7 @@ def main() -> None:
     # Periodic updates must not replace an already-current installation.
     if options.update and checkpoint == fingerprints(revision, standards, preferences, contents):
         print(f"Current at {revision}: {RULES}")
-        verify_agent_connections(Path.home(), RULES, contents, configure_runtime=bool(options.update))
+        verify_installation(revision, contents, apply=True)
         return
 
     # Bind the checkpoint to exactly the bytes being installed.
@@ -80,7 +82,205 @@ def main() -> None:
     install_rules(contents, state, previous)
     print(f"Installed {revision} at {RULES}")
     if options.update:
-        verify_agent_connections(Path.home(), RULES, contents, configure_runtime=bool(options.update))
+        verify_installation(revision, contents, apply=True)
+    else:
+        require_managed_skills(sync_managed_skills(revision, apply=True))
+
+
+def verify_installation(revision: str, contents: bytes, apply: bool) -> None:
+    """Reconcile or check skills and report shared rules connections for the revision.
+
+    contents is the expected installed rules. apply permits updating skills and
+    runtime registration. Report both kinds of connection failures where possible.
+    """
+    skills_valid = sync_managed_skills(revision, apply)
+    verify_agent_connections(Path.home(), RULES, contents, configure_runtime=apply)
+    require_managed_skills(skills_valid)
+
+
+def require_managed_skills(valid: bool) -> None:
+    """Exit unsuccessfully when the skill connection check returned False."""
+    if not valid:
+        sys.exit("One or more managed skill connections need attention. See README.md.")
+
+
+def sync_managed_skills(revision: str, apply: bool) -> bool:
+    """Verify committed skills at detected discovery roots; create or retire owned links if apply.
+
+    revision is the installed Git commit. False is read-only. Never replace a
+    same-name unmanaged path, even if its contents match. Report failures and
+    return False after checking the remaining roots.
+    """
+    # Establish the source before touching any provider's discovery directory.
+    source = CHECKOUT / "skills"
+    names = committed_skill_names(revision, source)
+    home = Path.home().resolve()
+    discovery = skill_discovery_roots(home)
+    roots = discovery.roots
+    if not names and not source.exists():
+        # Still inspect roots for links to retired skills.
+        roots = [root for root in roots if root.exists() or root.is_symlink()]
+
+    # Serialise link writes with other installer actions; checks remain read-only.
+    if apply and roots:
+        try:
+            with installation_lock(runtime_observation=True):
+                clean_checkout()
+                if commit_id("HEAD") != revision:
+                    sys.exit("Skill source revision changed during installation. Retry.")
+                problems = inspect_skill_roots(home, roots, source, names, apply=True)
+        except RuntimeError:
+            # A competing installer may already have connected every skill.
+            print("Skill writes deferred: another installer is active. Checking existing links.")
+            problems = inspect_skill_roots(home, roots, source, names, apply=False)
+    else:
+        problems = inspect_skill_roots(home, roots, source, names, apply=False)
+    return not problems and not discovery.failed
+
+
+def committed_skill_names(revision: str, source: Path) -> set[str]:
+    """Return valid skill names from revision's skills tree, rejecting local drift.
+
+    source is the live checkout's skills root. Accept only regular tracked
+    files, named skill directories containing SKILL.md and no extra files.
+    """
+    # Git's NUL-delimited tree avoids ambiguity in filenames.
+    records = git("ls-tree", "-r", "-z", revision, "--", "skills").split(b"\0")
+    committed_files = {}
+    names = set()
+    for record in records:
+        if not record:
+            continue
+        metadata, filename = record.split(b"\t", 1)
+        mode, kind, object_id = metadata.split()
+        relative = Path(os.fsdecode(filename)).relative_to("skills")
+        valid_name = len(relative.parts) >= 2 and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", relative.parts[0])
+        regular_blob = mode in (b"100644", b"100755") and kind == b"blob"
+        if not valid_name or not regular_blob:
+            sys.exit(f"Invalid committed skill path: {filename!r}")
+        committed_files[relative] = object_id.decode("ascii")
+        names.add(relative.parts[0])
+
+    # Refuse ignored extras and symlinks, not just changes visible to git status.
+    if source.is_symlink():
+        sys.exit(f"Invalid skill source: {source}")
+    actual_files = set()
+    for path in source.rglob("*"):
+        if path.is_symlink():
+            sys.exit(f"Invalid symbolic link in skill source: {path}")
+        if path.is_file():
+            actual_files.add(path.relative_to(source))
+        elif not path.is_dir():
+            sys.exit(f"Invalid skill source entry: {path}")
+    if actual_files != committed_files.keys():
+        sys.exit("Skill source differs from the committed file inventory.")
+
+    # Verify exact bytes as well: Git status can be suppressed with assume-unchanged.
+    for relative, object_id in committed_files.items():
+        if (source / relative).read_bytes() != git("cat-file", "blob", object_id):
+            sys.exit(f"Skill source differs from committed bytes: {relative}")
+    for name in names:
+        if Path(name, "SKILL.md") not in committed_files:
+            sys.exit(f"Missing committed SKILL.md for {name}.")
+    return names
+
+
+@dataclass(frozen=True)
+class SkillDiscovery:
+    """Hold known discovery roots and whether profile enumeration failed."""
+
+    roots: list[Path]
+    failed: bool = False
+
+
+def skill_discovery_roots(home: Path) -> SkillDiscovery:
+    """Return supported global skill discovery directories under home.
+
+    Codex and T3 Codex use the same provider-independent root; Claude uses
+    its native root. Discover native Gemini and isolated T3 profiles as needed.
+    """
+    # Shared Codex root is supported independently of whether the CLI has run.
+    roots = [home / ".agents" / "skills"]
+    claude = home / ".claude"
+    if claude.exists() or claude.is_symlink():
+        roots.append(claude / "skills")
+    profiles = home / ".t3" / "userdata" / "providers" / "antigravity"
+    detected = []
+    failed = False
+    if profiles.exists() or profiles.is_symlink():
+        try:
+            detected = sorted(path for path in profiles.iterdir() if path.is_dir() or path.is_symlink())
+        except OSError as error:
+            print(f"Managed skills need attention: cannot enumerate {profiles}: {error}")
+            failed = True
+    gemini = home / ".gemini"
+    if detected or gemini.exists() or gemini.is_symlink():
+        roots.append(gemini / "config" / "skills")
+    roots.extend(profile / "config" / "skills" for profile in detected)
+    return SkillDiscovery(roots, failed)
+
+
+def inspect_skill_roots(home: Path, roots: list[Path], source: Path, names: set[str], apply: bool) -> bool:
+    """Return whether any discovery root fails verification; optionally reconcile owned links.
+
+    Resolve root aliases once, rejecting escapes from home or overlaps with the
+    checkout. Continue checking independent roots after filesystem errors.
+    """
+    problems = False
+    checked = set()
+    for root in roots:
+        try:
+            resolved = root.resolve()
+            outside_home = resolved == home or not resolved.is_relative_to(home)
+            overlaps_checkout = resolved.is_relative_to(CHECKOUT) or CHECKOUT.is_relative_to(resolved)
+            if outside_home or overlaps_checkout:
+                raise OSError("unsafe skill discovery root")
+            if resolved not in checked:
+                if apply and names:
+                    resolved.mkdir(parents=True, exist_ok=True)
+                failed = inspect_skill_links(resolved, source, names, apply)
+                problems = problems or failed
+                if not failed:
+                    checked.add(resolved)
+            if resolved in checked:
+                print(f"Managed skills verified: {root} ({len(names)} skills)")
+        except (OSError, RuntimeError) as error:
+            print(f"Managed skills need attention: {root}: {error}")
+            problems = True
+    return problems
+
+
+def inspect_skill_links(root: Path, source: Path, names: set[str], apply: bool) -> bool:
+    """Check individual links at root and return whether any need attention.
+
+    apply permits creation of absent links and deletion of exact owned links
+    for retired names. Never replace existing unrelated directories or links.
+    """
+    # Each skill is independently linked; other skills in the root remain untouched.
+    problems = False
+    for name in sorted(names):
+        link = root / name
+        target = source / name
+        if apply and not link.exists() and not link.is_symlink():
+            link.symlink_to(target, target_is_directory=True)
+        if not links_to_shared_rules(link, target):
+            print(f"Managed skill needs attention: {link} must link to {target}")
+            problems = True
+
+    # Remove only exact absolute links originally created by this installer.
+    if not root.exists():
+        return problems
+    for link in root.iterdir():
+        if link.name in names or not link.is_symlink():
+            continue
+        if os.readlink(link) != str(source / link.name):
+            continue
+        if apply:
+            link.unlink()
+        else:
+            print(f"Retired managed skill needs attention: {link}")
+            problems = True
+    return problems
 
 
 @dataclass(frozen=True)
@@ -527,7 +727,7 @@ def parse_options() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--update", action="count", default=0, help="Advance clean main and install.")
-    modes.add_argument("--check", action="count", default=0, help="Check installed rules and detected assistant connections without writing or fetching.")
+    modes.add_argument("--check", action="count", default=0, help="Check installed rules, managed skills and detected assistant connections without writing or fetching.")
     modes.add_argument("--promote", action="store_true", help="Review active edits and approve source changes.")
     modes.add_argument("--recover", action="store_true", help="Review and rebuild installed rules with a private backup.")
     modes.add_argument("--record-claude-load", action="store_true", help=argparse.SUPPRESS)

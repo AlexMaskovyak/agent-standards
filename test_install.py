@@ -63,6 +63,270 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(result.returncode == 0, succeeds, f"{options}: {result.stdout}{result.stderr}")
         return result.stdout
 
+    def publish_skill(self, name: str, contents: str) -> Path:
+        """Commit a synthetic named skill with the supplied UTF-8 instructions and return its checkout path."""
+        # Keep the fixture in the public source rather than installing a separate provider copy.
+        source = self.upstream / "skills" / name / "SKILL.md"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(contents)
+        self.git("-C", str(self.upstream), "add", "skills")
+        self.publish("Check regressions.\n")
+        return self.checkout / "skills" / name
+
+    def connect_skill_providers(self) -> list[Path]:
+        """Connect all supported provider rules and return their distinct expected skill roots."""
+        # Use live shared rules so failures are attributable to skill distribution.
+        codex = self.home / ".codex" / "AGENTS.md"
+        claude = self.home / ".claude" / "CLAUDE.md"
+        t3_codex = self.home / ".t3" / "codex-shared" / "AGENTS.md"
+        profiles = self.home / ".t3" / "userdata" / "providers" / "antigravity"
+        configurations = [profiles / name / "config" for name in ("one", "two")]
+        links = [codex, t3_codex, *(config / "GEMINI.md" for config in configurations)]
+        for link in links:
+            link.parent.mkdir(parents=True)
+            link.symlink_to(self.rules)
+        claude.parent.mkdir()
+        claude.write_text("@../.agents/AGENTS.md\n")
+
+        # Model T3's alias of native Antigravity's folder before that target exists.
+        native = self.home / ".gemini" / "config" / "skills"
+        (configurations[0] / "skills").symlink_to(native, target_is_directory=True)
+        return [self.directory / "skills", claude.parent / "skills", native,
+                *(config / "skills" for config in configurations)]
+
+    def test_skill_install_connects_supported_roots_and_preserves_other_skills(self) -> None:
+        """First installation must expose one canonical skill through each supported provider path."""
+        source = self.publish_skill("frontend-testing", "Test visible regressions.\n")
+        self.git("-C", str(self.checkout), "pull", "--ff-only", "origin", "main")
+        roots = self.connect_skill_providers()
+        unrelated = roots[0] / "local-helper" / "SKILL.md"
+        unrelated.parent.mkdir(parents=True)
+        unrelated.write_text("My local helper.\n")
+
+        # Install and check before reading through each provider's discovery path.
+        self.install()
+        self.install("--check")
+
+        # Every provider must read the same live source, while unrelated skills stay unmanaged.
+        for root in roots:
+            installed = root / source.name
+            self.assertTrue(installed.is_symlink(), f"Publish a skill directory link under {root}")
+            self.assertEqual(os.readlink(installed), str(source), f"{root} must link to canonical source")
+            self.assertEqual((installed / "SKILL.md").read_bytes(), b"Test visible regressions.\n",
+                             f"{root} must discover the canonical skill instructions")
+        self.assertEqual(unrelated.read_text(), "My local helper.\n", "Preserve unrelated skill content")
+        self.assertFalse(unrelated.parent.is_symlink(), "Do not replace unrelated skill directories")
+
+    def test_skill_check_is_read_only_and_update_repairs_missing_links_and_new_profiles(self) -> None:
+        """An unchanged revision must still converge missing and newly discovered provider links."""
+        source = self.publish_skill("frontend-testing", "Test visible regressions.\n")
+        self.connect_skill_providers()
+        self.install("--update")
+        checkpoint = self.state.read_bytes()
+        missing = self.directory / "skills" / source.name
+        self.assertTrue(missing.is_symlink(), "Initial update must create the skill connection")
+        missing.unlink()
+        profile = self.home / ".t3" / "userdata" / "providers" / "antigravity" / "new" / "config"
+        profile.mkdir(parents=True)
+        (profile / "GEMINI.md").symlink_to(self.rules)
+        new_root = profile / "skills"
+
+        # Report missing connections without mutating new or existing provider configuration.
+        self.install("--check", succeeds=False)
+        self.assertFalse(missing.is_symlink(), "Read-only check must leave missing link absent")
+        self.assertFalse(new_root.exists(), "Read-only check must not create a new provider root")
+        self.assertEqual(self.state.read_bytes(), checkpoint, "Check must preserve the AGENTS checkpoint")
+
+        # The scheduled no-op update must repair links without republishing unchanged rules.
+        self.install("--update")
+        self.install("--check")
+        for link in (missing, new_root / source.name):
+            self.assertTrue(link.is_symlink(), f"Update must create missing connection {link}")
+            self.assertEqual(link.resolve(strict=True), source.resolve(strict=True),
+                             f"Connect {link} to the live committed skill")
+        self.assertEqual(self.state.read_bytes(), checkpoint, "Skill repair must not republish current rules")
+
+    def test_skill_updates_propagate_and_removed_owned_links_are_pruned(self) -> None:
+        """Upstream content and removal must reach providers without touching unrelated links."""
+        source = self.publish_skill("frontend-testing", "Original behavior.\n")
+        roots = self.connect_skill_providers()
+        self.install("--update")
+        unrelated = roots[0] / "external-helper"
+        self.assertTrue(unrelated.parent.is_dir(), "Initial update must create the shared discovery root")
+        unrelated.symlink_to(self.home / "missing-external-helper", target_is_directory=True)
+
+        # Change the committed content and observe each live symlink after a real fast-forward.
+        self.publish_skill(source.name, "Updated behavior.\n")
+        self.install("--update")
+        for root in roots:
+            self.assertEqual((root / source.name / "SKILL.md").read_text(), "Updated behavior.\n",
+                             f"Updated canonical bytes must reach {root}")
+
+        # Remove the upstream skill and ensure only exact managed links disappear.
+        self.git("-C", str(self.upstream), "rm", "-r", f"skills/{source.name}")
+        self.publish("Check regressions.\n")
+        self.install("--update")
+        self.install("--check")
+        for root in roots:
+            self.assertFalse((root / source.name).is_symlink(), f"Prune stale owned link in {root}")
+        self.assertTrue(unrelated.is_symlink(), "Preserve unrelated broken links")
+
+    def test_skill_same_name_conflicts_survive_failed_install_and_update(self) -> None:
+        """Existing unrelated content must not be silently replaced by managed skill links."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        self.git("-C", str(self.checkout), "pull", "--ff-only", "origin", "main")
+        roots = self.connect_skill_providers()
+        local_skill = roots[0] / source.name / "SKILL.md"
+        local_skill.parent.mkdir(parents=True)
+        local_skill.write_text("Private existing behavior.\n")
+        other = self.home / "other-skill"
+        other.mkdir()
+        wrong_link = roots[1] / source.name
+        wrong_link.parent.mkdir()
+        wrong_link.symlink_to(other, target_is_directory=True)
+
+        # Reject the conflict through both installation modes and the read-only verification.
+        for options in ((), ("--update",), ("--check",)):
+            self.install(*options, succeeds=False)
+            self.assertEqual(local_skill.read_text(), "Private existing behavior.\n",
+                             "Never overwrite existing skill content")
+            self.assertFalse(local_skill.parent.is_symlink(), "Do not replace the existing directory")
+            self.assertTrue(wrong_link.is_symlink(), "Preserve wrong-target user link")
+            self.assertEqual(os.readlink(wrong_link), str(other), "Do not retarget an unrelated link")
+
+    def test_skill_dirty_and_ignored_source_files_block_installation(self) -> None:
+        """A generated or private file in the public skill source must not pass verification."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        self.install("--update")
+        installed = self.directory / "skills" / source.name
+        checkpoint = self.state.read_bytes()
+        extra = source / "generated-private.txt"
+        extra.write_text("Do not distribute.\n")
+
+        # Both visible and ignored local files can change a linked skill's effective content.
+        self.install("--check", succeeds=False)
+        with (self.checkout / ".git" / "info" / "exclude").open("a") as excludes:
+            excludes.write("\n/skills/frontend-testing/generated-private.txt\n")
+        self.install("--check", succeeds=False)
+        self.install("--update", succeeds=False)
+
+        # Refusing the dirty source must preserve the file and previous published state.
+        self.assertEqual(extra.read_text(), "Do not distribute.\n", "Never discard local work")
+        self.assertTrue(installed.is_symlink(), "Do not remove a published connection on validation failure")
+        self.assertEqual(self.state.read_bytes(), checkpoint, "Do not rewrite current rules on source failure")
+
+    def test_skill_recovery_preview_is_read_only_and_approved_recovery_installs_links(self) -> None:
+        """Recovery must not publish skills during preview but must repair links after approval."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        self.git("-C", str(self.checkout), "pull", "--ff-only", "origin", "main")
+        roots = self.connect_skill_providers()
+        self.rules.write_text("Legacy untracked rules.\n")
+
+        # Recovery preview must not write a checkpoint, rules, or skill connections.
+        self.install("--recover", "--dry-run")
+        self.assertEqual(self.rules.read_text(), "Legacy untracked rules.\n", "Preview must preserve legacy rules")
+        self.assertFalse(self.state.exists(), "Preview must not create a checkpoint")
+        for root in roots:
+            self.assertFalse((root / source.name).is_symlink(), f"Preview must not create a skill link in {root}")
+
+        # Explicit approval rebuilds the canonical rules and publishes each missing managed skill.
+        self.install("--recover", answer="recover\n")
+        self.install("--check")
+        self.assertEqual(self.rules.read_text(), "Check regressions.\n", "Recovery must publish canonical rules")
+        self.assertTrue(self.state.is_file(), "Recovery must create the install checkpoint")
+        for root in roots:
+            installed = root / source.name
+            self.assertTrue(installed.is_symlink(), f"Approved recovery must connect {root}")
+            self.assertEqual(os.readlink(installed), str(source), f"Recovery must connect {root} to canonical source")
+
+    def test_skill_check_rejects_assume_unchanged_source_edits(self) -> None:
+        """Verify the actual linked skill bytes even when Git status conceals tracked edits."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        self.install("--update")
+        checkpoint = self.state.read_bytes()
+        instructions = source / "SKILL.md"
+        relative = instructions.relative_to(self.checkout)
+        self.git("-C", str(self.checkout), "update-index", "--assume-unchanged", str(relative))
+        instructions.write_text("Uncommitted behavior.\n")
+        status = subprocess.check_output(["git", "status", "--porcelain"], cwd=self.checkout,
+                                         env=self.environment)
+
+        # Prove Git's ordinary cleanliness check cannot identify this fixture's modification.
+        self.assertEqual(status, b"", "Assume-unchanged must hide the tracked modification from Git status")
+        self.install("--check", succeeds=False)
+
+        # Verification must protect the edited source and leave the installation unchanged.
+        self.assertEqual(instructions.read_text(), "Uncommitted behavior.\n", "Preserve local edits")
+        self.assertEqual(self.state.read_bytes(), checkpoint, "Read-only verification must preserve checkpoint")
+        installed = self.directory / "skills" / source.name
+        self.assertTrue(installed.is_symlink(), "Do not remove the existing discovery link")
+        self.assertEqual(os.readlink(installed), str(source), "Do not alter the existing link target")
+
+    def test_skill_invalid_t3_profile_root_does_not_block_other_providers(self) -> None:
+        """Report T3 enumeration failure while still installing and checking independent providers."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        codex = self.home / ".codex" / "AGENTS.md"
+        codex.parent.mkdir()
+        codex.symlink_to(self.rules)
+        claude = self.home / ".claude" / "CLAUDE.md"
+        claude.parent.mkdir()
+        claude.write_text("@../.agents/AGENTS.md\n")
+        profiles = self.home / ".t3" / "userdata" / "providers" / "antigravity"
+        profiles.parent.mkdir(parents=True)
+        profiles.write_text("Not a profile directory.")
+
+        # Fail the aggregate status but still reconcile healthy provider connections.
+        output = self.install("--update", succeeds=False)
+        self.assertIn(f"Managed skills need attention: cannot enumerate {profiles}", output,
+                      "Identify the malformed T3 root in skill diagnostics")
+        self.assertIn("Assistant connection verified: Codex", output, "Keep AGENTS diagnostics for other providers")
+        self.assertIn("Verified 2 of 3 detected assistant connections", output,
+                      "Preserve the AGENTS connection count and report the discovery failure")
+        for root in (self.directory / "skills", claude.parent / "skills"):
+            installed = root / source.name
+            self.assertTrue(installed.is_symlink(), f"Install {root} despite unrelated T3 failure")
+            self.assertEqual(os.readlink(installed), str(source), f"Connect {root} to canonical skill source")
+
+        # A later read-only check must still report the enumeration failure and preserve the malformed file.
+        output = self.install("--check", succeeds=False)
+        self.assertIn(f"Managed skills need attention: cannot enumerate {profiles}", output,
+                      "Read-only check must report the unresolved T3 discovery failure")
+        self.assertIn("Verified 2 of 3 detected assistant connections", output,
+                      "Read-only check must retain the independent AGENTS diagnostics")
+        self.assertEqual(profiles.read_text(), "Not a profile directory.", "Do not replace the invalid root")
+
+    def test_skill_committed_source_symlink_is_rejected(self) -> None:
+        """A committed skill must not expose a file outside its tracked regular-file source."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        target = self.upstream / "skills" / source.name / "external"
+        target.symlink_to(self.home / "outside")
+        self.git("-C", str(self.upstream), "add", "skills")
+        self.publish("Check regressions.\n")
+
+        # Reject the invalid canonical source without publishing a provider connection.
+        self.install("--update", succeeds=False)
+        installed = self.directory / "skills" / source.name
+        self.assertFalse(installed.is_symlink(), "Do not publish a skill containing a source symlink")
+
+    def test_skill_roots_outside_home_or_inside_checkout_are_not_written(self) -> None:
+        """A provider's root alias must not redirect installer writes outside the safe discovery area."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        self.git("-C", str(self.checkout), "pull", "--ff-only", "origin", "main")
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        root = self.directory / "skills"
+
+        # Refuse both an external root and a path within the canonical checkout.
+        for target in (Path(outside.name), self.checkout / "skills"):
+            with self.subTest(target=target):
+                root.symlink_to(target, target_is_directory=True)
+                self.install(succeeds=False)
+                self.assertTrue(root.is_symlink(), "Preserve the user's existing root alias")
+                self.assertEqual(os.readlink(root), str(target), "Do not retarget the root alias")
+                redirected = target / source.name
+                self.assertFalse(redirected.is_symlink(), "Never write a skill link to a prohibited root")
+            root.unlink()
+
     def test_check_reports_source_changes_without_rewriting_installed_files(self) -> None:
         """A private edit is pending until installed and remains separate from public rules."""
         self.install()
