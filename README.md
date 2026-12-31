@@ -59,7 +59,9 @@ ls -l "$HOME"/.t3/userdata/providers/antigravity/*/config/GEMINI.md
 
 Every `--check` and `--update` now inspects the documented provider homes above,
 including every detected T3 Antigravity profile. A symbolic link must resolve to
-the live shared AGENTS.md, not a separate copy. Claude Code must have a standalone
+the live shared AGENTS.md, not a separate copy. A nonempty Codex
+`AGENTS.override.md` takes precedence and must itself link to the shared rules.
+Claude Code must have a standalone
 import pointing to the shared rules (or a direct symbolic link). Invalid or missing
 entry points in detected homes are reported and cause a nonzero exit; the installer
 never overwrites assistant configurations. Missing provider homes are reported as

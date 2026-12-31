@@ -340,9 +340,53 @@ install.git("-c", "credential.helper=", "-c", f"core.askPass={sys.argv[1]}", "cr
             self.assertIn("Verified 0 of 4 detected assistant connections", output, "Fail all invalid connections")
             for name in ("Codex", "Claude Code", "T3 Codex", "T3 Antigravity (profile)"):
                 self.assertIn(f"Assistant connection needs attention: {name}:", output, f"Report {name} explicitly")
+        # Publishing new rules must likewise expose invalid connections.
+        self.publish("Check browser tests.\n")
+        output = self.install("--update", succeeds=False)
+        self.assertIn("Verified 0 of 4 detected assistant connections", output, "Check after advancing main")
+        self.assertEqual(self.rules.read_text(), "Check browser tests.\n", "Install the updated canonical rules")
         self.assertFalse(codex.is_symlink(), "Do not silently replace a user's existing copy")
         self.assertTrue(t3.is_symlink(), "Do not replace an invalid provider link")
         self.assertFalse((profile / "config" / "GEMINI.md").exists(), "Do not create missing config files")
+
+    def test_check_respects_codex_override_precedence(self) -> None:
+        """A higher-priority override must not silently shadow the shared rules."""
+        self.install()
+        for provider in (self.home / ".codex", self.home / ".t3" / "codex-shared"):
+            provider.mkdir(parents=True)
+            (provider / "AGENTS.md").symlink_to(self.rules)
+            override = provider / "AGENTS.override.md"
+
+            # A nonempty override shadows the shared link; an empty override falls back.
+            override.write_text("Unrelated instructions.\n")
+            output = self.install("--check", succeeds=False)
+            self.assertIn(str(override), output, "Identify the shadowing override")
+            override.write_text("")
+            self.install("--check")
+
+            # A live link at the higher-priority path also consumes the shared rules.
+            override.unlink()
+            override.symlink_to(self.rules)
+            self.install("--check")
+
+    def test_check_ignores_imports_in_consecutive_html_comments(self) -> None:
+        """Closing one comment must not make an import in a later comment active."""
+        self.install()
+        claude = self.home / ".claude" / "CLAUDE.md"
+        claude.parent.mkdir()
+        for prefix in ("<!-- closed --> <!--", "<!--\n--> <!--"):
+            claude.write_text(prefix + "\n@../.agents/AGENTS.md\n-->\n")
+            self.install("--check", succeeds=False)
+        claude.write_text("~~~text <!-- -->\n@../.agents/AGENTS.md\n~~~\n")
+        self.install("--check", succeeds=False)
+
+    def test_check_rejects_invalid_antigravity_profile_root(self) -> None:
+        """An existing malformed profile root cannot be reported as absent."""
+        self.install()
+        profiles = self.home / ".t3" / "userdata" / "providers" / "antigravity"
+        profiles.parent.mkdir(parents=True)
+        profiles.write_text("Not a profile directory")
+        self.install("--check", succeeds=False)
 
     def test_update_does_not_replace_current_rules_or_create_recovery_backups(self) -> None:
         """Polling an unchanged upstream must leave the installation and checkpoint untouched."""

@@ -143,19 +143,33 @@ def discover_agent_connections(home: Path) -> list[AgentConnection]:
         provider_home = connection.path.parent
         home_detected = provider_home.exists() or provider_home.is_symlink()
         if home_detected:
-            detected.append(connection)
+            detected.append(effective_codex_connection(connection))
         else:
             print(f"Assistant home not detected: {connection.name} ({provider_home})")
 
     # Each Antigravity profile has its own configuration, so missing config files must be reported.
     profiles = home / ".t3" / "userdata" / "providers" / "antigravity"
-    profile_candidates = profiles.glob("*")
+    profiles_missing = not profiles.exists() and not profiles.is_symlink()
+    profile_candidates = [] if profiles_missing else list(profiles.iterdir())
     profile_homes = sorted(path for path in profile_candidates if path.is_dir() or path.is_symlink())
     if not profile_homes:
         print(f"Assistant profiles not detected: T3 Antigravity ({profiles})")
     for profile in profile_homes:
         detected.append(AgentConnection(f"T3 Antigravity ({profile.name})", profile / "config" / "GEMINI.md"))
     return detected
+
+
+def effective_codex_connection(connection: AgentConnection) -> AgentConnection:
+    """Return the higher-priority Codex override when it is present and nonempty."""
+    if connection.path.name != "AGENTS.md":
+        return connection
+    override = connection.path.with_name("AGENTS.override.md")
+    # An invalid override is not grounds for claiming the lower-priority file is loaded.
+    override_present = override.exists() or override.is_symlink()
+    if override_present:
+        if not override.is_file() or override.stat().st_size:
+            return AgentConnection(connection.name, override)
+    return connection
 
 
 def links_to_shared_rules(path: Path, target: Path) -> bool:
@@ -213,16 +227,18 @@ def standalone_imports(lines: list[str]) -> Iterator[str]:
             if closes_fence:
                 fence = ""
             continue
-        # Ignore HTML comments, including multiline comments containing import examples.
-        if in_comment:
-            if "-->" in line:
-                in_comment = False
-            continue
-        if "<!--" in line:
-            in_comment = "-->" not in line.split("<!--", 1)[1]
-            continue
-        if marker:
+        # An opening fence outside comments may contain literal comment markers.
+        if marker and not in_comment:
             fence = marker.group(1)
+            continue
+        # Ignore HTML comments, including multiline comments containing import examples.
+        contains_comment = in_comment or "<!--" in line
+        if contains_comment:
+            for delimiter in re.findall(r"<!--|-->", line):
+                if in_comment and delimiter == "-->":
+                    in_comment = False
+                elif not in_comment and delimiter == "<!--":
+                    in_comment = True
             continue
         is_import_line = line.startswith("@") and len(line) > 1
         if is_import_line:
