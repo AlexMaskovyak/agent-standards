@@ -274,6 +274,76 @@ install.git("-c", "credential.helper=", "-c", f"core.askPass={sys.argv[1]}", "cr
         self.assertNotEqual(protected.returncode, 0, "Noninteractive missing credentials must fail")
         self.assertFalse(marker.exists(), "The noninteractive installer must not invoke askpass")
 
+    def test_check_and_update_verify_documented_assistant_connections(self) -> None:
+        """Each documented provider must resolve to current shared rules across an actual update."""
+        # Create the four documented provider types, with two separate Antigravity profiles.
+        self.install()
+        codex = self.home / ".codex" / "AGENTS.md"
+        claude = self.home / ".claude" / "CLAUDE.md"
+        t3 = self.home / ".t3" / "codex-shared" / "AGENTS.md"
+        profiles = self.home / ".t3" / "userdata" / "providers" / "antigravity"
+        antigravity = [profiles / name / "config" / "GEMINI.md" for name in ("one", "two")]
+        links = [codex, t3, *antigravity]
+        for link in links:
+            link.parent.mkdir(parents=True)
+            link.symlink_to(self.rules)
+        claude.parent.mkdir()
+        claude.write_text("# Personal instructions\n@../.agents/AGENTS.md\n")
+
+        # Verify the configured connections with the read-only command, then update the actual rules.
+        output = self.install("--check")
+        self.assertIn("Verified 5 of 5 detected assistant connections", output, "Verify every configured profile")
+        self.assertIn("Live session instruction loading is not verified", output, "Do not claim runtime attestation")
+        self.publish("Check browser tests.\n")
+        updated = self.install("--update")
+
+        # Verify links point at the new bytes, and a recurring no-op update verifies connections too.
+        self.assertIn("Verified 5 of 5 detected assistant connections", updated, "Check links after publication")
+        for link in links:
+            self.assertEqual(link.read_bytes(), b"Check browser tests.\n", f"{link} must read the new shared bytes")
+        self.assertEqual(claude.read_text(), "# Personal instructions\n@../.agents/AGENTS.md\n",
+                         "Do not rewrite the Claude memory file")
+        self.assertIn("Verified 5 of 5 detected assistant connections", self.install("--update"),
+                      "An unchanged update must still verify assistant connections")
+
+    def test_check_reports_undetected_assistants_without_claiming_runtime_verification(self) -> None:
+        """A new installation without provider homes must report that no connections were checked."""
+        # Installation is supported before any assistant is connected.
+        self.install()
+
+        # The check must explicitly distinguish no detected homes from verified connections.
+        output = self.install("--check")
+        for name in ("Codex", "Claude Code", "T3 Codex", "T3 Antigravity"):
+            self.assertIn(f"not detected: {name}", output, f"Report {name} as undetected")
+        self.assertIn("Verified 0 of 0 detected assistant connections", output, "Do not claim any connections")
+        self.assertIn("Live session instruction loading is not verified", output, "Do not claim runtime loading")
+
+    def test_check_rejects_broken_or_copied_assistant_connections(self) -> None:
+        """A stale copy, missing profile file or commented import must not count as connected."""
+        # Existing homes must not be mistaken for absence just because their entry points are broken.
+        self.install()
+        codex = self.home / ".codex" / "AGENTS.md"
+        codex.parent.mkdir()
+        codex.write_bytes(self.rules.read_bytes())
+        claude = self.home / ".claude" / "CLAUDE.md"
+        claude.parent.mkdir()
+        claude.write_text("```text\n@../.agents/AGENTS.md\n```\n<!--\n@../.agents/AGENTS.md\n-->\n")
+        t3 = self.home / ".t3" / "codex-shared" / "AGENTS.md"
+        t3.parent.mkdir(parents=True)
+        t3.symlink_to(self.home / "missing.md")
+        profile = self.home / ".t3" / "userdata" / "providers" / "antigravity" / "profile"
+        profile.mkdir(parents=True)
+
+        # A check and no-op update must report every failure without overwriting any client files.
+        for mode in ("--check", "--update"):
+            output = self.install(mode, succeeds=False)
+            self.assertIn("Verified 0 of 4 detected assistant connections", output, "Fail all invalid connections")
+            for name in ("Codex", "Claude Code", "T3 Codex", "T3 Antigravity (profile)"):
+                self.assertIn(f"Assistant connection needs attention: {name}:", output, f"Report {name} explicitly")
+        self.assertFalse(codex.is_symlink(), "Do not silently replace a user's existing copy")
+        self.assertTrue(t3.is_symlink(), "Do not replace an invalid provider link")
+        self.assertFalse((profile / "config" / "GEMINI.md").exists(), "Do not create missing config files")
+
     def test_update_does_not_replace_current_rules_or_create_recovery_backups(self) -> None:
         """Polling an unchanged upstream must leave the installation and checkpoint untouched."""
         self.install()

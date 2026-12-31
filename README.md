@@ -10,7 +10,7 @@ Run these commands from the checkout root. Preview local edits before installing
 
 | Command | Effect |
 | --- | --- |
-| `python3 install.py --check` | Read local files and report differences without fetching or writing. |
+| `python3 install.py --check` | Verify local rules and detected assistant connections without fetching or writing. |
 | `python3 install.py --promote --dry-run` | Preview public and private edits without writing. |
 | `python3 install.py --promote` | Apply approved edits to their sources or record a completed public commit. |
 | `python3 install.py` | Install committed rules and private preferences locally. |
@@ -54,6 +54,28 @@ If you use these T3 profiles, the following commands read the configured links. 
 ls -l "$HOME/.t3/codex-shared/AGENTS.md"
 ls -l "$HOME"/.t3/userdata/providers/antigravity/*/config/GEMINI.md
 ```
+
+## Verify assistant connections
+
+Every `--check` and `--update` now inspects the documented provider homes above,
+including every detected T3 Antigravity profile. A symbolic link must resolve to
+the live shared AGENTS.md, not a separate copy. Claude Code must have a standalone
+import pointing to the shared rules (or a direct symbolic link). Invalid or missing
+entry points in detected homes are reported and cause a nonzero exit; the installer
+never overwrites assistant configurations. Missing provider homes are reported as
+not detected, not as verified. Custom provider homes outside the documented paths
+are not discovered by this check.
+
+```sh
+python3 "$HOME/.agents/agent-standards/install.py" --check
+```
+
+Read the per-assistant result and detected/verified count. The scheduled updater
+runs the same check even if no rules changed. Its log records any broken connection.
+These checks verify the files assistants are configured to read, not whether a live
+session has loaded the latest rules. Start a fresh session after updating. In Claude
+Code, `/context` can show imported memory files. Other assistants may need their
+own runtime inspection; no model is invoked by this verifier.
 
 ## Check installed rules
 

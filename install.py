@@ -53,6 +53,7 @@ def main() -> None:
         if checkpoint != expected:
             sys.exit("Local sources changed. Run install.py to install them.")
         print(f"Current at {revision}: {RULES}")
+        verify_agent_connections(Path.home(), RULES, contents)
         return
 
     # Refresh the public source only after validating the old installation.
@@ -65,12 +66,167 @@ def main() -> None:
     # Periodic updates must not replace an already-current installation.
     if options.update and checkpoint == fingerprints(revision, standards, preferences, contents):
         print(f"Current at {revision}: {RULES}")
+        verify_agent_connections(Path.home(), RULES, contents)
         return
 
     # Bind the checkpoint to exactly the bytes being installed.
     state = installation_state(revision, Sources(standards, preferences), contents)
     install_rules(contents, state, previous)
     print(f"Installed {revision} at {RULES}")
+    if options.update:
+        verify_agent_connections(Path.home(), RULES, contents)
+
+
+@dataclass(frozen=True)
+class AgentConnection:
+    """Describe the documented global instructions entry point for one detected assistant."""
+
+    name: str
+    path: Path
+    uses_import: bool = False
+
+
+def verify_agent_connections(home: Path, rules: Path, expected_contents: bytes) -> None:
+    """Report documented assistant entry points under home and fail on broken detected connections.
+
+    rules is the shared AGENTS.md and expected_contents is the verified source content.
+    Confirm the active file still matches before inspecting local settings, without
+    invoking a model or changing any configuration. Missing provider homes are reported
+    as not detected; loaded instructions in live sessions are not attested.
+    """
+    # Do not attest a connection to rules that changed after the install or check.
+    active_rules_match = not rules.is_symlink() and rules.is_file() and rules.read_bytes() == expected_contents
+    if not active_rules_match:
+        sys.exit("Shared rules changed during connection verification. Run --check again.")
+    target = rules.resolve(strict=True)
+
+    # Discover known provider homes, then verify each detected entry point.
+    connections = discover_agent_connections(home)
+    verified = []
+    problems = []
+    for connection in connections:
+        if connection.uses_import:
+            matches = imports_shared_rules(connection.path, target)
+        else:
+            matches = links_to_shared_rules(connection.path, target)
+        if matches:
+            verified.append(connection.name)
+            print(f"Assistant connection verified: {connection.name} ({connection.path})")
+        else:
+            problems.append(connection.name)
+            requirement = "must contain a standalone import of" if connection.uses_import else "must be a symbolic link to"
+            print(f"Assistant connection needs attention: {connection.name}: {connection.path} {requirement} {target}")
+
+    # A missing provider home is not proof that the agent is absent or configured elsewhere.
+    if not connections:
+        print("No documented assistant homes detected. Connect assistants as described in README.md.")
+    print(f"Verified {len(verified)} of {len(connections)} detected assistant connections. "
+          "Live session instruction loading is not verified.")
+    if problems:
+        sys.exit("One or more detected assistant connections need attention. See README.md.")
+
+
+def discover_agent_connections(home: Path) -> list[AgentConnection]:
+    """Return documented connection paths for existing provider homes under home.
+
+    Inspect Codex, Claude Code, the T3 shared Codex home and each T3 Antigravity profile.
+    Report missing documented homes without assuming whether those providers are installed elsewhere.
+    """
+    # Detect each supported default or shared provider home independently.
+    candidates = [
+        AgentConnection("Codex", home / ".codex" / "AGENTS.md"),
+        AgentConnection("Claude Code", home / ".claude" / "CLAUDE.md", uses_import=True),
+        AgentConnection("T3 Codex", home / ".t3" / "codex-shared" / "AGENTS.md"),
+    ]
+    detected = []
+    for connection in candidates:
+        provider_home = connection.path.parent
+        home_detected = provider_home.exists() or provider_home.is_symlink()
+        if home_detected:
+            detected.append(connection)
+        else:
+            print(f"Assistant home not detected: {connection.name} ({provider_home})")
+
+    # Each Antigravity profile has its own configuration, so missing config files must be reported.
+    profiles = home / ".t3" / "userdata" / "providers" / "antigravity"
+    profile_candidates = profiles.glob("*")
+    profile_homes = sorted(path for path in profile_candidates if path.is_dir() or path.is_symlink())
+    if not profile_homes:
+        print(f"Assistant profiles not detected: T3 Antigravity ({profiles})")
+    for profile in profile_homes:
+        detected.append(AgentConnection(f"T3 Antigravity ({profile.name})", profile / "config" / "GEMINI.md"))
+    return detected
+
+
+def links_to_shared_rules(path: Path, target: Path) -> bool:
+    """Return whether path is a live symbolic link resolving to target, not a copy or hard link."""
+    # Atomic replacement of the target must remain visible through the assistant's entry point.
+    if not path.is_symlink():
+        return False
+    try:
+        return path.resolve(strict=True) == target
+    except (OSError, RuntimeError):
+        return False
+
+
+def imports_shared_rules(path: Path, target: Path) -> bool:
+    """Return whether a regular Claude memory file contains a standalone import resolving to target.
+
+    Recognize the documented relative import or an absolute path. Ignore imports in fenced
+    code examples and HTML comments. Also accept a direct symbolic link to the shared rules.
+    """
+    if links_to_shared_rules(path, target):
+        return True
+    # Relative imports via a different symlink may resolve differently in the assistant.
+    if path.is_symlink() or not path.is_file():
+        return False
+    # A missing or unreadable file cannot establish a configured import.
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return False
+
+    # Do not count the literal import text in Markdown examples or comments.
+    for line in standalone_imports(lines):
+        try:
+            import_path = Path(line[1:]).expanduser()
+            if (path.parent / import_path).resolve(strict=True) == target:
+                return True
+        except (OSError, RuntimeError):
+            continue
+    return False
+
+
+def standalone_imports(lines: list[str]) -> Iterator[str]:
+    """Yield unindented standalone @imports outside fenced code blocks and HTML comments.
+
+    This recognizes the documented memory import form, not arbitrary Markdown.
+    Treat ambiguous or incomplete markup conservatively rather than claiming a live import.
+    """
+    fence = ""
+    in_comment = False
+    for line in lines:
+        # Track fenced code examples before considering an import.
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence:
+            closes_fence = marker is not None and marker.group(1).startswith(fence) and not marker.group(2).strip()
+            if closes_fence:
+                fence = ""
+            continue
+        # Ignore HTML comments, including multiline comments containing import examples.
+        if in_comment:
+            if "-->" in line:
+                in_comment = False
+            continue
+        if "<!--" in line:
+            in_comment = "-->" not in line.split("<!--", 1)[1]
+            continue
+        if marker:
+            fence = marker.group(1)
+            continue
+        is_import_line = line.startswith("@") and len(line) > 1
+        if is_import_line:
+            yield line.rstrip()
 
 
 def parse_options() -> argparse.Namespace:
@@ -79,7 +235,7 @@ def parse_options() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--update", action="count", default=0, help="Advance clean main and install.")
-    modes.add_argument("--check", action="count", default=0, help="Check local files without writing or fetching.")
+    modes.add_argument("--check", action="count", default=0, help="Check installed rules and detected assistant connections without writing or fetching.")
     modes.add_argument("--promote", action="store_true", help="Review active edits and approve source changes.")
     modes.add_argument("--recover", action="store_true", help="Review and rebuild installed rules with a private backup.")
     parser.add_argument("--dry-run", action="store_true", help="Preview promotion or recovery without writing or prompting.")
