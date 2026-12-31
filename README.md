@@ -93,10 +93,13 @@ python3 "$HOME/.agents/agent-standards/install.py" --check
 
 Check is read-only and reports a nonzero exit for missing or incorrect managed
 links, unsafe roots or source drift. The installer checks the committed source
-inventory and refuses a dirty checkout; no unrelated skills are compared,
-copied or deleted. Because the symlinks point at the live checkout, do not
-edit or switch branches there: use a separate development checkout or worktree
-and merge changes to main. Existing links immediately expose checkout changes,
+inventory and refuses a dirty checkout, feature branch or detached HEAD during
+installation, update, approved recovery and verification; no unrelated skills
+are compared, copied or deleted. Because the symlinks point at the live
+checkout, develop skills in a separate checkout or worktree and merge changes
+to main. The AGENTS.md-only promotion workflow may temporarily use a branch
+in the installation checkout; do not edit skills on that branch and return
+to main before installation or verification. Existing links immediately expose checkout changes,
 including local edits or invalid updates before the installer can detect them.
 New links are created during reconciliation. This is deliberate: skills need no
 private overlay or generated copies like AGENTS.md.
@@ -216,7 +219,12 @@ For example, if you edited a shared test rule and a private tool preference in `
    python3 install.py --promote
    ```
 
-6. Run `python3 install.py --check`. Expect `Current`. Until the public commit is recorded, the checkout or checkpoint will still show pending changes.
+6. For private-only edits on main, run `python3 install.py --check`.
+   For a public change, publish and merge the promotion through your normal PR
+   workflow, switch the installation checkout back to main, then run
+   `python3 install.py --update` and `python3 install.py --check`. Expect
+   `Current`. Verification intentionally rejects feature branches and detached
+   HEAD even when they contain the same commit as main.
 
 If a source changed independently, the private boundary is ambiguous, or the previous commit is unavailable, stop and reconcile manually. Older checkpoints without private snapshots require the original preferences to match their recorded hash. For missing checkpoints, follow [recovery](#recover-your-changes) before installing.
 

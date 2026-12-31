@@ -38,6 +38,10 @@ def main() -> None:
         record_claude_load()
         return
     clean_checkout()
+    # Promotion can prepare a public commit on a feature branch; read-only previews do not publish.
+    installs_or_checks = not options.promote and not options.dry_run
+    if installs_or_checks:
+        require_main_branch()
     preferences = private_rules()
     revision = commit_id("HEAD")
     standards = public_rules(revision)
@@ -112,6 +116,7 @@ def sync_managed_skills(revision: str, apply: bool) -> bool:
     return False after checking the remaining roots.
     """
     # Establish the source before touching any provider's discovery directory.
+    require_main_branch()
     source = CHECKOUT / "skills"
     names = committed_skill_names(revision, source)
     home = Path.home().resolve()
@@ -126,6 +131,7 @@ def sync_managed_skills(revision: str, apply: bool) -> bool:
         try:
             with installation_lock(runtime_observation=True):
                 clean_checkout()
+                require_main_branch()
                 if commit_id("HEAD") != revision:
                     sys.exit("Skill source revision changed during installation. Retry.")
                 problems = inspect_skill_roots(home, roots, source, names, apply=True)
@@ -851,8 +857,9 @@ def require_recovery_inputs(revision: str, sources: Sources, files: dict[Path, b
 
     Stop without publishing if the checkout becomes dirty or any reviewed input changes.
     """
-    # A clean worktree and matching inputs are required before and after creating a backup.
+    # A clean main worktree and matching inputs are required before and after creating a backup.
     clean_checkout()
+    require_main_branch()
     files_changed = local_files() != files
     revision_changed = commit_id("HEAD") != revision
     private_source_changed = private_rules() != sources.private
@@ -1211,12 +1218,17 @@ def fingerprints(revision: str, standards: bytes, preferences: bytes, contents: 
     }
 
 
-def update_main() -> None:
-    """Fetch origin/main and fast-forward local main. Reject other branches and unpublished local history."""
-    # A fast-forward alone also succeeds when local main is ahead of origin.
+def require_main_branch() -> None:
+    """Reject feature branches and detached HEAD before managing the live installation."""
     branch = git("branch", "--show-current").strip()
     if branch != b"main":
-        sys.exit("Switch to main before updating.")
+        sys.exit("Switch to main before installing, updating, recovering or checking managed skills and rules.")
+
+
+def update_main() -> None:
+    """Fetch origin/main and fast-forward local main. Reject other branches and unpublished local history."""
+    require_main_branch()
+    # A fast-forward alone also succeeds when local main is ahead of origin.
     git("fetch", "origin", "refs/heads/main")
     target = commit_id("FETCH_HEAD")
     local_commits = git("rev-list", "--max-count=1", f"{target}..HEAD")

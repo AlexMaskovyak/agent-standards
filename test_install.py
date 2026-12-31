@@ -239,6 +239,40 @@ class InstallationTests(unittest.TestCase):
             self.assertTrue(installed.is_symlink(), f"Approved recovery must connect {root}")
             self.assertEqual(os.readlink(installed), str(source), f"Recovery must connect {root} to canonical source")
 
+    def test_skill_operations_require_main_before_publishing_or_verifying(self) -> None:
+        """Clean feature branches and detached HEAD must not publish or attest managed skills."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        self.install("--update")
+        installed = self.directory / "skills" / source.name
+        original_rules = self.rules.read_bytes()
+        original_state = self.state.read_bytes()
+
+        # Use the same revision on non-main branches so checkpoint checks cannot mask the branch guard.
+        for switch_args in (("-c", "feature"), ("--detach", "main")):
+            with self.subTest(switch_args=switch_args):
+                self.git("-C", str(self.checkout), "switch", *switch_args)
+                try:
+                    # Read-only previews must remain available before returning to main.
+                    self.install("--recover", "--dry-run")
+                    self.install("--promote", "--dry-run")
+                    self.assertEqual(self.state.read_bytes(), original_state, "Previews must preserve the checkpoint")
+
+                    self.install("--check", succeeds=False)
+                    self.assertTrue(installed.is_symlink(), "Checking must leave the existing connection intact")
+                    installed.unlink()
+                    for options in ((), ("--update",), ("--recover",)):
+                        self.install(*options, succeeds=False, answer="recover\n")
+                        self.assertFalse(installed.is_symlink(), "A non-main checkout must not publish links")
+                        self.assertEqual(self.rules.read_bytes(), original_rules, "Preserve installed rules")
+                        self.assertEqual(self.state.read_bytes(), original_state, "Preserve the checkpoint")
+                finally:
+                    self.git("-C", str(self.checkout), "switch", "main")
+
+                # The normal updater must recover once the installation checkout is back on main.
+                self.install("--update")
+                self.install("--check")
+                self.assertEqual(installed.resolve(strict=True), source, "Reconnect the canonical skill on main")
+
     def test_skill_check_rejects_assume_unchanged_source_edits(self) -> None:
         """Verify the actual linked skill bytes even when Git status conceals tracked edits."""
         source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
