@@ -431,6 +431,7 @@ These commands copy the current commit, create sample preferences and install th
 demo=$(mktemp -d "${TMPDIR:-/tmp}/agent-demo.XXXXXXXX") &&
   git clone -q --no-local . "$demo/repo" &&
   git -C "$demo/repo" remote remove origin &&
+  git -C "$demo/repo" switch -C main &&
   mkdir "$demo/.agents" &&
   printf '# Private\nUse blue.\n' > "$demo/.agents/personal.md"
 printf 'Demo directory: %s\n' "$demo"
