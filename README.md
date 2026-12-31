@@ -14,6 +14,8 @@ Run these commands from the checkout root. Preview local edits before installing
 | `python3 install.py --promote --dry-run` | Preview public and private edits without writing. |
 | `python3 install.py --promote` | Apply approved edits to their sources or record a completed public commit. |
 | `python3 install.py` | Install committed rules and private preferences locally. |
+| `python3 install.py --recover --dry-run` | Preview recovery without writing, fetching or prompting. |
+| `python3 install.py --recover` | Back up and rebuild a damaged or untracked installation after explicit approval. |
 | `python3 install.py --update` | Fetch and install upstream rules. Read [One-time upgrade](#one-time-upgrade) first. |
 
 ## Install on macOS or Linux
@@ -157,8 +159,8 @@ python3 "$HOME/.agents/agent-standards/auto_update.py" --status
 tail -n 30 "$HOME/.agents/auto-update.log"
 ```
 
-The log is private; do not paste its contents publicly. No credentials are prompted
-for during the background fetch. To stop automatic updates without interrupting
+The log is private; do not paste its contents publicly. Background Git disables
+terminal prompts and configured Git and SSH askpass helpers. To stop automatic updates without interrupting
 an active run or changing installed rules:
 
 ```sh
@@ -190,49 +192,54 @@ Keep these files private. Save any wanted edits in the appropriate source and ve
 
 ## Recover your changes
 
-If the installer reports changed output or an invalid checkpoint, preserve the files first. The rules and checkpoint are replaced separately. An interruption between replacements can also cause a mismatch.
+Run recovery when the installer reports untracked edits, missing rules or an
+invalid checkpoint. Recovery uses the committed public rules and current
+`~/.agents/personal.md`. It never publishes private text to Git, guesses which
+untracked lines belong in private preferences or changes assistant links.
 
-1. Close editors holding the active rules open and stop other installers. Start in the root of your clean agent-standards checkout, wherever you cloned it. If the active file is missing, restore it from a trusted backup first. These commands create a private backup and compare it with local sources. Keep the output private. Only `diff` exit code 1 means differences. Stop on any other error.
+Close editors and stop other installers before recovery. If a background update
+is active, wait for it to finish. From the clean checkout run:
 
-   ```sh
-   checkout=$(pwd -P) &&
-     test -f "$checkout/install.py" &&
-     rules="$HOME/.agents" &&
-     backup=$(mktemp -d "$rules/recovery.XXXXXXXX") &&
-     cp "$rules/AGENTS.md" "$backup/" &&
-     git -C "$checkout" show HEAD:AGENTS.md > "$backup/expected.md" &&
-     (
-       set -e
-       if test -f "$rules/install-state.json"; then
-         cp "$rules/install-state.json" "$backup/"
-       fi
-       if test -f "$rules/personal.md"; then
-         printf '\n' >> "$backup/expected.md"
-         cat "$rules/personal.md" >> "$backup/expected.md"
-       fi
-       diff -u "$backup/expected.md" "$backup/AGENTS.md"
-     )
-   ```
+```sh
+python3 install.py --recover --dry-run
+```
 
-2. Review the differences and confirm the backup contains your original instructions. Save wanted private edits in `~/.agents/personal.md`. Keep shared changes in Git. Leave the active file unchanged.
-3. In the same shell, run the following commands once. They build and check the replacement in the backup directory before replacing either live file. The final check should print `Current`. On failure, keep the backup and inspect the error. If only the rules were replaced, both versions are available. Restart from step 1 after fixing the error.
+This read-only preview shows the exact proposed active rules changes. If the old
+file contains CRLF line endings, invalid UTF-8 or terminal controls, the preview
+uses escaped byte lines instead of printing those bytes directly. Keep the
+output private. If you want to retain instructions that would be removed,
+reconcile them in `~/.agents/personal.md` or, for intended shared changes, use the
+normal Git review workflow. Use `--promote` first if your checkpoint is valid
+and you want to promote edits.
 
-   ```sh
-   (
-     set -e
-     : "${backup:?Run step 1 first}" "${checkout:?Run step 1 first}" "${rules:?Run step 1 first}"
-     mkdir "$backup/.agents"
-     if test -f "$rules/personal.md"; then
-       cp "$rules/personal.md" "$backup/.agents/"
-     fi
-     HOME="$backup" python3 "$checkout/install.py"
-     HOME="$backup" python3 "$checkout/install.py" --check
-     cmp "$rules/AGENTS.md" "$backup/AGENTS.md"
-     mv "$backup/.agents/AGENTS.md" "$rules/AGENTS.md"
-     mv "$backup/.agents/install-state.json" "$rules/install-state.json"
-     python3 "$checkout/install.py" --check
-   )
-   ```
+Run the following to preview again and approve the recovery by typing `recover`:
+
+```sh
+python3 install.py --recover
+```
+
+The installer preserves the original active rules, checkpoint (even if invalid)
+and private preferences in a private `~/.agents/recovery-*` directory. It then
+installs the reviewed rules, rebuilds the checkpoint and verifies the result.
+Expect `Current`. The previous active rules are also retained by the atomic
+installation process so late editor saves are not lost. Unmatched instructions
+remain in the backup, not in active rules. Cancellation leaves all files unchanged.
+If any source changes during approval or backup, recovery stops without
+publishing the preview. An interrupted publication may require running recovery
+again; keep the printed backup and close writers before retrying.
+
+For an old checkout that does not expose `--recover`, fetch the new installer
+first from a clean local `main` branch. This only changes the Git checkout,
+not the active instructions:
+
+```sh
+git -C "$HOME/.agents/agent-standards" pull --ff-only origin main &&
+  python3 "$HOME/.agents/agent-standards/install.py" --recover
+```
+
+After recovery, use the usual `--update` or [enable automatic updates](#automatic-updates-on-macos).
+Keep backups private. Remove them manually only after confirming the current
+rules and checkpoint and closing editors that may still be writing the old file.
 
 ## Try promotion safely
 

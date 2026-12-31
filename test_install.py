@@ -115,6 +115,165 @@ class InstallationTests(unittest.TestCase):
         self.install()
         self.install("--check")
 
+    def test_recover_untracked_legacy_installation_with_backup(self) -> None:
+        """Reconcile unmatched active rules only on approval; retain the originals privately."""
+        # Reproduce the reported missing-checkpoint installation with an unmatched local rule.
+        original = b"Check regressions.\n\nUntracked local instruction.\n"
+        self.rules.write_bytes(original)
+        self.private.write_text("Use local tools.\n")
+        expected = b"Check regressions.\n\nUse local tools.\n"
+
+        # A read-only preview must show the complete proposed change without writing anything.
+        preview = self.install("--recover", "--dry-run")
+        self.assertIn("-Untracked local instruction.", preview, "Show what will leave active rules")
+        self.assertIn("+Use local tools.", preview, "Show what will enter active rules")
+        self.assertEqual(self.rules.read_bytes(), original, "Preview must preserve active rules")
+        self.assertFalse(self.state.exists(), "Preview must not create a checkpoint")
+        self.assertEqual(list(self.directory.glob("recovery-*")), [], "Preview must not write backups")
+
+        # Refusing the proposed replacement leaves the original installation intact.
+        self.install("--recover", succeeds=False, answer="cancel\n")
+        self.assertEqual(self.rules.read_bytes(), original, "Cancellation must preserve rules")
+        self.assertFalse(self.state.exists(), "Cancellation must not create a checkpoint")
+        self.assertEqual(list(self.directory.glob("recovery-*")), [], "Cancellation must not write backups")
+
+        # Approval installs only reviewed sources, while preserving the untracked version privately.
+        self.install("--recover", answer="recover\n")
+        self.install("--check")
+        self.assertEqual(self.rules.read_bytes(), expected, "Install only reviewed source rules")
+        backup, = self.directory.glob("recovery-*")
+        self.assertEqual((backup / "AGENTS.md").read_bytes(), original, "Preserve untracked instructions exactly")
+        self.assertEqual((backup / "personal.md").read_bytes(), self.private.read_bytes(),
+                         "Preserve private preferences")
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o700, "Keep recovery directory private")
+
+        # A subsequent real Git update must now work without needing another recovery.
+        self.publish("Check browser tests.\n")
+        self.install("--update")
+        self.install("--check")
+        self.assertEqual(self.rules.read_bytes(), b"Check browser tests.\n\nUse local tools.\n",
+                         "A recovered installation must accept subsequent updates")
+
+    def test_recover_invalid_checkpoint_and_missing_rules(self) -> None:
+        """Back up invalid checkpoint bytes even when output is missing and rebuild from sources."""
+        # The recorded checkpoint is not interpretable and no generated rules remain.
+        self.state.write_bytes(b"not valid JSON")
+
+        # Explicit recovery uses the source rather than relying on invalid metadata.
+        self.install("--recover", answer="recover\n")
+        self.install("--check")
+
+        # Preserve the invalid metadata verbatim and restore active rules.
+        backup, = self.directory.glob("recovery-*")
+        self.assertEqual((backup / "install-state.json").read_bytes(), b"not valid JSON",
+                         "Preserve original malformed checkpoint")
+        self.assertEqual(self.rules.read_text(), "Check regressions.\n", "Restore missing active rules")
+
+    def test_recover_matching_crlf_preferences_rebuilds_checkpoint(self) -> None:
+        """A matching legacy installation with CRLF preferences needs no unsafe diff."""
+        # Normal installation permits private CRLF bytes; simulate a missing checkpoint.
+        preferences = b"Use local tools.\r\n"
+        expected = b"Check regressions.\n\n" + preferences
+        self.private.write_bytes(preferences)
+        self.rules.write_bytes(expected)
+
+        # Rebuild the checkpoint without changing the accepted rule bytes.
+        self.install("--recover", answer="recover\n")
+        self.install("--check")
+
+        # Preserve both current and backed up preferences verbatim.
+        self.assertEqual(self.rules.read_bytes(), expected, "Do not normalize matching CRLF bytes")
+        backup, = self.directory.glob("recovery-*")
+        self.assertEqual((backup / "AGENTS.md").read_bytes(), expected, "Preserve original matching rules")
+
+    def test_recover_escapes_invalid_and_control_bytes_in_preview(self) -> None:
+        """Arbitrary legacy bytes must be recoverable without emitting unsafe terminal controls."""
+        # Simulate untracked CRLF, invalid UTF-8 and escape sequences in the original.
+        original = b"Old instructions\r\nInvalid: \xff\nControl: \x1b[2J\n"
+        self.rules.write_bytes(original)
+
+        # The preview must be safe and read-only even when normal promotion cannot display it.
+        preview = self.install("--recover", "--dry-run")
+        self.assertIn("escaped byte lines", preview, "Identify the escaped preview format")
+        self.assertIn(r"\xff", preview, "Represent invalid UTF-8 without losing its byte value")
+        self.assertIn(r"\r\n", preview, "Represent CRLF rather than normalizing it")
+        self.assertNotIn("\x1b", preview, "Never print the raw terminal escape sequence")
+        self.assertEqual(self.rules.read_bytes(), original, "A preview must not modify original bytes")
+
+        # Explicit approval restores public rules but retains every original byte privately.
+        self.install("--recover", answer="recover\n")
+        self.install("--check")
+        backup, = self.directory.glob("recovery-*")
+        self.assertEqual((backup / "AGENTS.md").read_bytes(), original, "Preserve undecodable original bytes")
+        self.assertEqual(self.rules.read_text(), "Check regressions.\n", "Install the reviewed source")
+
+    def test_recover_rejects_source_change_during_confirmation(self) -> None:
+        """Reject a change to private preferences after displaying the recovery diff."""
+        # Simulate the user receiving a preview followed by an external source edit.
+        self.rules.write_text("Untracked instruction.\n")
+        self.private.write_text("Original preference.\n")
+        script = '''
+import install
+import sys
+
+class Approval:
+    """Change private input while simulating the user's approval."""
+
+    def readline(self) -> str:
+        """Save a competing private edit and return the user's confirmation."""
+        install.PRIVATE.write_text("Changed after preview.\\n")
+        return "recover\\n"
+
+sys.stdin = Approval()
+sys.argv = ["install.py", "--recover"]
+install.main()
+'''
+        # Exercise the real recovery workflow with the competing write timed at confirmation.
+        result = subprocess.run([sys.executable, "-B", "-c", script], cwd=self.checkout,
+                                env=self.environment, capture_output=True, text=True)
+
+        # No approved installation may be published based on stale private preferences.
+        self.assertNotEqual(result.returncode, 0, "Do not approve different private inputs")
+        self.assertEqual(self.rules.read_text(), "Untracked instruction.\n", "Preserve the active file")
+        self.assertFalse(self.state.exists(), "Do not write a checkpoint for an unapproved recovery")
+        self.assertEqual(list(self.directory.glob("recovery-*")), [], "Do not publish a stale backup")
+
+    def test_noninteractive_git_does_not_invoke_configured_askpass(self) -> None:
+        """A noninteractive installer must not launch a credential prompt even with askpass configured."""
+        # A fake GUI helper records invocations and returns synthetic credentials; no network is used.
+        marker = self.home / "askpass-invoked"
+        helper = self.home / "fake-askpass"
+        helper.write_text("#!/bin/sh\n" +
+                          'touch "$ASKPASS_MARKER"\n' + "printf 'fake-credential\\n'\n")
+        helper.chmod(0o700)
+        environment = dict(self.environment, GIT_ASKPASS=str(helper), SSH_ASKPASS=str(helper),
+                           ASKPASS_MARKER=str(marker), GIT_TERMINAL_PROMPT="0",
+                           GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        script = """
+import install
+import sys
+
+install.git("-c", "credential.helper=", "-c", f"core.askPass={sys.argv[1]}", "credential", "fill")
+"""
+        credential_request = "protocol=https\nhost=example.invalid\n\n"
+
+        # Prove the fixture would invoke a helper without the installer's protection.
+        control = subprocess.run(
+            ["git", "-c", "credential.helper=", "-c", f"core.askPass={helper}", "credential", "fill"],
+            cwd=self.checkout, env=environment, input=credential_request, capture_output=True, text=True,
+        )
+        self.assertEqual(control.returncode, 0, "Configured askpass must work in the control case")
+        self.assertTrue(marker.exists(), "Control command must invoke the fake helper")
+        marker.unlink()
+
+        # Exercise the real installer Git call under the environment used by older scheduled jobs.
+        protected = subprocess.run([sys.executable, "-B", "-c", script, str(helper)], cwd=self.checkout,
+                                   env=environment, input=credential_request, capture_output=True, text=True)
+
+        # Missing credentials must fail without launching a configured helper.
+        self.assertNotEqual(protected.returncode, 0, "Noninteractive missing credentials must fail")
+        self.assertFalse(marker.exists(), "The noninteractive installer must not invoke askpass")
+
     def test_update_does_not_replace_current_rules_or_create_recovery_backups(self) -> None:
         """Polling an unchanged upstream must leave the installation and checkpoint untouched."""
         self.install()

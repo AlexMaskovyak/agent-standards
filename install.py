@@ -40,6 +40,9 @@ def main() -> None:
     if options.promote:
         promote(revision, Sources(standards, preferences), previous, options.dry_run)
         return
+    if options.recover:
+        recover(revision, Sources(standards, preferences), previous, options.dry_run)
+        return
     checkpoint = verified_checkpoint(previous, contents)
 
     # A check always uses local inputs and never initializes a missing checkpoint.
@@ -78,10 +81,12 @@ def parse_options() -> argparse.Namespace:
     modes.add_argument("--update", action="count", default=0, help="Advance clean main and install.")
     modes.add_argument("--check", action="count", default=0, help="Check local files without writing or fetching.")
     modes.add_argument("--promote", action="store_true", help="Review active edits and approve source changes.")
-    parser.add_argument("--dry-run", action="store_true", help="Preview promotion without writing or prompting.")
+    modes.add_argument("--recover", action="store_true", help="Review and rebuild installed rules with a private backup.")
+    parser.add_argument("--dry-run", action="store_true", help="Preview promotion or recovery without writing or prompting.")
     options = parser.parse_args()
-    if options.dry_run and not options.promote:
-        parser.error("--dry-run requires --promote")
+    supports_preview = options.promote or options.recover
+    if options.dry_run and not supports_preview:
+        parser.error("--dry-run requires --promote or --recover")
     if max(options.update, options.check) > 1:
         parser.error("Specify each option only once.")
     return options
@@ -141,6 +146,110 @@ def promote(revision: str, sources: Sources, files: dict[Path, bytes], dry_run: 
     apply_promotion(revision, sources, proposed, files, checkout_public)
 
 
+def recover(revision: str, sources: Sources, files: dict[Path, bytes], dry_run: bool) -> None:
+    """Preview and rebuild from committed rules and current private preferences.
+
+    revision identifies the reviewed commit; sources contains its public rules and current
+    private bytes; files contains any existing rules and checkpoint bytes. dry_run only
+    displays the preview. Otherwise, require explicit approval before writing.
+    """
+    # Recovery backups must never be written inside the public checkout.
+    if RULES.parent.resolve().is_relative_to(CHECKOUT):
+        sys.exit("Keep the private rules directory outside the public checkout.")
+
+    # Show the exact replacement, including any existing instructions that will be omitted.
+    contents = combined_rules(sources.public, sources.private)
+    active = files.get(RULES, b"")
+    print(f"Recovering from committed rules at {revision} and {PRIVATE} (if present).")
+    print("Review locally. Existing instructions omitted below will be retained in a private backup, not installed.")
+    if active == contents:
+        print("The installed rules already match; recovery will rebuild the checkpoint.")
+    else:
+        show_recovery_changes(active, contents)
+    if dry_run:
+        return
+
+    # Recovery never guesses which unmatched lines should become private or public instructions.
+    print("To retain unmatched instructions in active rules, cancel and reconcile their source first.")
+    print("Type recover to back up the originals and install the previewed rules:", flush=True)
+    if sys.stdin.readline().rstrip("\r\n") != "recover":
+        sys.exit("Recovery cancelled. No files changed.")
+    apply_recovery(revision, sources, files, contents)
+
+
+def apply_recovery(revision: str, sources: Sources, files: dict[Path, bytes], contents: bytes) -> None:
+    """Install the approved contents and verify the recovered checkpoint under the writer lock.
+
+    revision and sources identify the reviewed inputs; files records original rules and
+    checkpoint bytes, including invalid metadata. Stop on concurrent changes, preserve
+    originals and publish through the existing atomic installation mechanism.
+    """
+    # Hold the same lock used by normal installs through backup, replacement and verification.
+    RULES.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with installation_lock():
+        require_recovery_inputs(revision, sources, files)
+        backup = save_recovery_backup(files, sources.private)
+        require_recovery_inputs(revision, sources, files)
+
+        # Reuse normal publication, which also preserves the displaced file's inode.
+        state = installation_state(revision, sources, contents)
+        publish_rules(contents, state, files.get(RULES))
+        verify_recovery(revision, sources, contents, backup)
+
+
+def require_recovery_inputs(revision: str, sources: Sources, files: dict[Path, bytes]) -> None:
+    """Require the original reviewed revision, private source and active files to remain unchanged.
+
+    Stop without publishing if the checkout becomes dirty or any reviewed input changes.
+    """
+    # A clean worktree and matching inputs are required before and after creating a backup.
+    clean_checkout()
+    files_changed = local_files() != files
+    revision_changed = commit_id("HEAD") != revision
+    private_source_changed = private_rules() != sources.private
+    if files_changed or revision_changed or private_source_changed:
+        sys.exit("Installation or sources changed during recovery review. Preview again.")
+
+
+def save_recovery_backup(files: dict[Path, bytes], preferences: bytes) -> Path:
+    """Save exact original rules and checkpoint bytes plus existing private preferences.
+
+    files may omit missing originals; preferences is empty if no private file exists.
+    Return the owner-only backup directory. Fail without changing the installation if
+    any backup write fails.
+    """
+    # Keep even malformed checkpoint bytes for later inspection and preserve private preferences.
+    backup = Path(tempfile.mkdtemp(prefix="recovery-", dir=RULES.parent))
+    print(f"Private recovery backup: {backup}", flush=True)
+    originals = dict(files)
+    if preferences:
+        originals[PRIVATE] = preferences
+    for path, original in originals.items():
+        saved = backup / path.name
+        saved.touch(mode=0o600, exist_ok=False)
+        saved.write_bytes(original)
+    return backup
+
+
+def verify_recovery(revision: str, sources: Sources, contents: bytes, backup: Path) -> None:
+    """Verify installed rules, checkpoint and current sources against the approved replacement.
+
+    revision, sources and contents describe the expected installation. Report the backup
+    directory on verification failure, and print Current only after all checks pass.
+    """
+    # Check persisted bytes and checkpoint, then ensure the sources still match the approval.
+    installed = local_files()
+    expected = fingerprints(revision, sources.public, sources.private, contents)
+    rules_match = installed.get(RULES) == contents
+    checkpoint_matches = verified_checkpoint(installed, contents) == expected
+    revision_matches = commit_id("HEAD") == revision
+    private_source_matches = private_rules() == sources.private
+    recovery_matches = rules_match and checkpoint_matches and revision_matches and private_source_matches
+    if not recovery_matches:
+        sys.exit(f"Recovery verification failed. Preserve {backup} and inspect the current sources.")
+    print(f"Current at {revision}: {RULES}")
+
+
 def installed_sources(raw: bytes, saved: dict[str, str], current: Sources) -> Sources:
     """Recover the installed public revision and private snapshot from validated checkpoint bytes.
 
@@ -189,22 +298,67 @@ def split_edits(active: bytes, original: Sources) -> Sources:
 
 
 def show_changes(label: str, before: bytes, after: bytes) -> None:
-    """Print a local unified diff of the named UTF-8 source, including missing final newlines."""
+    """Print a local unified diff of two printable UTF-8 sources under the given label.
+
+    before and after must use LF line endings, with no terminal controls except tabs.
+    Reject other input before displaying a promotion preview.
+    """
     # Preserve line endings so a final newline edit is visible.
     old = preview_lines(before)
     new = preview_lines(after)
-    for line in unified_diff(old, new, fromfile=label, tofile=label):
+    print_changes(label, old, new)
+
+
+def show_recovery_changes(before: bytes, after: bytes) -> None:
+    """Show active and replacement rules; escape byte lines if either cannot safely be displayed.
+
+    Unlike promotion, recovery must be able to back up arbitrary untracked bytes.
+    The escaped form distinguishes literal backslashes from byte escapes and includes line endings.
+    """
+    # Surrogate escapes let us identify invalid UTF-8 without losing the original bytes.
+    old_text = before.decode("utf-8", errors="surrogateescape")
+    new_text = after.decode("utf-8", errors="surrogateescape")
+    old_text_is_printable = is_printable_preview_text(old_text)
+    new_text_is_printable = is_printable_preview_text(new_text)
+    label = "Installed AGENTS.md -> recovered AGENTS.md"
+    if old_text_is_printable and new_text_is_printable:
+        show_changes(label, before, after)
+        return
+
+    # Byte representations never emit terminal controls or silently normalize CRLF.
+    print("Recovery preview uses escaped byte lines because some input is not printable UTF-8 with LF endings.")
+    old_lines = escaped_preview_lines(before)
+    new_lines = escaped_preview_lines(after)
+    print_changes(label, old_lines, new_lines)
+
+
+def escaped_preview_lines(content: bytes) -> list[str]:
+    """Return terminal-safe representations of original byte lines, including their endings."""
+    # Each displayed line ends in a real LF; repr preserves the original bytes as escapes.
+    return [repr(line) + "\n" for line in content.splitlines(keepends=True)]
+
+
+def print_changes(label: str, before: list[str], after: list[str]) -> None:
+    """Print the unified diff for prepared line lists with a shared display label."""
+    # Distinguish a missing final line ending from a normal diff line.
+    for line in unified_diff(before, after, fromfile=label, tofile=label):
         print(line, end="" if line.endswith("\n") else "\n\\ No newline at end of file\n")
 
 
 def preview_lines(content: bytes) -> list[str]:
-    """Return UTF-8 lines with endings intact. Reject controls that could conceal proposed edits."""
-    # Allow ordinary Markdown whitespace but prevent terminal escape sequences and rewrites.
+    """Return printable UTF-8 lines with endings intact. Reject undecodable or unsafe content."""
+    # Promotion must not accept control characters that could conceal proposed public edits.
     text = content.decode()
-    unsafe = (not char.isprintable() for char in text if char not in "\n\t")
-    if any(unsafe):
+    if not is_printable_preview_text(text):
         sys.exit("Preview requires printable UTF-8 with LF line endings. Review the files manually.")
     return text.splitlines(keepends=True)
+
+
+def is_printable_preview_text(content: str) -> bool:
+    """Return whether text consists of printable characters, LF line endings and tabs."""
+    # Treat other whitespace, controls and undecodable surrogate escapes as unsafe.
+    unsafe_characters = (char for char in content if char not in "\n\t" and not char.isprintable())
+    return not any(unsafe_characters)
 
 
 def apply_promotion(
@@ -356,13 +510,13 @@ def verified_checkpoint(files: dict[Path, bytes], expected: bytes) -> dict[str, 
     # A legacy installation must match before an update can advance main.
     if STATE not in files:
         if files.get(RULES, expected) != expected:
-            sys.exit(f"Untracked edits in {RULES}. See README.md for recovery.")
+            sys.exit(f"Untracked edits in {RULES}. Preview with --recover --dry-run; run --recover to reconcile with a backup.")
         return {}
 
     # Compare with the last install even when the current sources differ.
     state = checkpoint_fields(files[STATE])
     if RULES not in files:
-        sys.exit(f"{RULES} is missing. See README.md for recovery.")
+        sys.exit(f"{RULES} is missing. Preview with --recover --dry-run; run --recover to restore.")
     actual_hash = sha256(files[RULES]).hexdigest()
     if actual_hash != state["generated_sha256"]:
         sys.exit(f"{RULES} changed since installation. Preview with --promote --dry-run or see README.md for recovery.")
@@ -393,7 +547,7 @@ def checkpoint_fields(raw: bytes) -> dict[str, str]:
         if not all(valid_hashes):
             raise ValueError
     except (ValueError, KeyError, TypeError):
-        sys.exit(f"Invalid checkpoint at {STATE}. See README.md for recovery.")
+        sys.exit(f"Invalid checkpoint at {STATE}. Preview with --recover --dry-run; run --recover to rebuild.")
 
     return state
 
@@ -529,7 +683,13 @@ def git(*arguments: str) -> bytes:
     Args:
         arguments: Git subcommand followed by its options and operands.
     """
-    return subprocess.check_output(["git", *arguments], cwd=CHECKOUT)
+    # Existing background jobs set GIT_TERMINAL_PROMPT=0 even before the plist was fixed.
+    environment = dict(os.environ)
+    is_noninteractive = environment.get("GIT_TERMINAL_PROMPT") == "0"
+    if is_noninteractive:
+        environment["GIT_ASKPASS"] = "/usr/bin/false"
+        environment["SSH_ASKPASS"] = "/usr/bin/false"
+    return subprocess.check_output(["git", *arguments], cwd=CHECKOUT, env=environment)
 
 
 if __name__ == "__main__":
