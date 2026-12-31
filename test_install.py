@@ -25,8 +25,12 @@ class InstallationTests(unittest.TestCase):
         # Isolate both Git configuration and the installed files.
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.home = Path(folder.name)
-        self.environment = dict(os.environ, HOME=str(self.home))
+        self.home = Path(folder.name).resolve()
+        self.environment = dict(os.environ, HOME=str(self.home),
+                                XDG_CONFIG_HOME=str(self.home / ".config"),
+                                XDG_DATA_HOME=str(self.home / ".local" / "share"),
+                                XDG_CACHE_HOME=str(self.home / ".cache"),
+                                SKILLSHARE_AUTO_UPDATE_CHECK="false")
         self.directory = self.home / ".agents"
         self.directory.mkdir()
         self.rules = self.directory / "AGENTS.md"
@@ -73,6 +77,16 @@ class InstallationTests(unittest.TestCase):
         self.publish("Check regressions.\n")
         return self.checkout / "skills" / name
 
+    def skillshare(self, *arguments: str) -> str:
+        """Run a noninteractive global Skillshare command in the disposable home and return stdout."""
+        # Exercise the installed dependency, not a test double or the machine's global configuration.
+        result = subprocess.run(
+            ["skillshare", *arguments, "-g"],
+            cwd=self.home, env=self.environment, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, f"{arguments}: {result.stdout}{result.stderr}")
+        return result.stdout
+
     def connect_skill_providers(self) -> list[Path]:
         """Connect all supported provider rules and return their distinct expected skill roots."""
         # Use live shared rules so failures are attributable to skill distribution.
@@ -107,6 +121,14 @@ class InstallationTests(unittest.TestCase):
         self.install()
         self.install("--check")
 
+        # The shared configuration must also expose the canonical source to direct Skillshare users.
+        status = json.loads(self.skillshare("status", "--json"))
+        self.assertEqual(Path(status["source"]["path"]).resolve(), source.parent,
+                         "Use the repository's skills directory as the native Skillshare source")
+        target_paths = {Path(target["path"]).resolve() for target in status["targets"]}
+        self.assertEqual(target_paths, {root.resolve() for root in roots},
+                         "Register each distinct provider discovery directory with Skillshare")
+
         # Every provider must read the same live source, while unrelated skills stay unmanaged.
         for root in roots:
             installed = root / source.name
@@ -123,6 +145,8 @@ class InstallationTests(unittest.TestCase):
         self.connect_skill_providers()
         self.install("--update")
         checkpoint = self.state.read_bytes()
+        config = self.home / ".config" / "skillshare" / "config.yaml"
+        original_config = config.read_bytes()
         missing = self.directory / "skills" / source.name
         self.assertTrue(missing.is_symlink(), "Initial update must create the skill connection")
         missing.unlink()
@@ -136,6 +160,7 @@ class InstallationTests(unittest.TestCase):
         self.assertFalse(missing.is_symlink(), "Read-only check must leave missing link absent")
         self.assertFalse(new_root.exists(), "Read-only check must not create a new provider root")
         self.assertEqual(self.state.read_bytes(), checkpoint, "Check must preserve the AGENTS checkpoint")
+        self.assertEqual(config.read_bytes(), original_config, "Check must not update Skillshare targets")
 
         # The scheduled no-op update must repair links without republishing unchanged rules.
         self.install("--update")
@@ -145,6 +170,39 @@ class InstallationTests(unittest.TestCase):
             self.assertEqual(link.resolve(strict=True), source.resolve(strict=True),
                              f"Connect {link} to the live committed skill")
         self.assertEqual(self.state.read_bytes(), checkpoint, "Skill repair must not republish current rules")
+
+    def test_skill_removed_profile_is_not_recreated_by_scheduled_updates(self) -> None:
+        """Retire the installer-registered native target when a T3 profile is removed."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        roots = self.connect_skill_providers()
+        self.install("--update")
+        removed_root = roots[-1]
+        profile = removed_root.parents[1]
+        self.assertEqual((removed_root / source.name).resolve(strict=True), source,
+                         "The profile must start with an independently registered skill destination")
+        config = self.home / ".config" / "skillshare" / "config.yaml"
+        original_config = config.read_bytes()
+        original_targets = json.loads(self.skillshare("target", "list", "--json"))["targets"]
+        original_paths = {Path(target["path"]).resolve() for target in original_targets}
+        self.assertIn(removed_root, original_paths, "The native target for this profile must exist")
+
+        # Removing the profile must be reported without repair or configuration writes during a check.
+        shutil.rmtree(profile)
+        self.install("--check", succeeds=False)
+        self.assertFalse(profile.exists(), "The read-only check must not recreate a removed profile")
+        self.assertEqual(config.read_bytes(), original_config, "Checking must not remove native targets")
+
+        # A scheduled update should retire only the absent profile and leave it absent.
+        self.install("--update")
+        self.install("--check")
+        targets = json.loads(self.skillshare("target", "list", "--json"))["targets"]
+        remaining_paths = {Path(target["path"]).resolve() for target in targets}
+        self.assertEqual(remaining_paths, original_paths - {removed_root},
+                         "Remove only the retired native target from Skillshare")
+        self.assertFalse(profile.exists(), "Never recreate a removed profile during synchronization")
+        for root in roots[:-1]:
+            self.assertEqual((root / source.name).resolve(strict=True), source,
+                             f"Preserve the other active provider skill at {root}")
 
     def test_skill_updates_propagate_and_removed_owned_links_are_pruned(self) -> None:
         """Upstream content and removal must reach providers without touching unrelated links."""
@@ -162,14 +220,36 @@ class InstallationTests(unittest.TestCase):
             self.assertEqual((root / source.name / "SKILL.md").read_text(), "Updated behavior.\n",
                              f"Updated canonical bytes must reach {root}")
 
-        # Remove the upstream skill and ensure only exact managed links disappear.
+        # Keep the source nonempty so Skillshare can distinguish removal from a disconnected source.
+        survivor = self.publish_skill("surviving-helper", "Keep this canonical skill.\n")
         self.git("-C", str(self.upstream), "rm", "-r", f"skills/{source.name}")
         self.publish("Check regressions.\n")
         self.install("--update")
         self.install("--check")
         for root in roots:
             self.assertFalse((root / source.name).is_symlink(), f"Prune stale owned link in {root}")
+            self.assertEqual((root / survivor.name).resolve(strict=True), survivor,
+                             f"Publish the surviving skill to {root}")
         self.assertTrue(unrelated.is_symlink(), "Preserve unrelated broken links")
+
+    def test_skill_last_removal_does_not_force_pruning(self) -> None:
+        """An empty source must not trigger destructive synchronization of the last published link."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        self.install("--update")
+        installed = self.directory / "skills" / source.name
+        unrelated = self.directory / "skills" / "local-helper" / "SKILL.md"
+        unrelated.parent.mkdir()
+        unrelated.write_text("Unmanaged local instructions.\n")
+
+        # Skillshare deliberately holds managed links when the source is empty.
+        self.git("-C", str(self.upstream), "rm", "-r", f"skills/{source.name}")
+        self.publish("Check regressions.\n")
+        self.install("--update", succeeds=False)
+        self.install("--check", succeeds=False)
+
+        # Require explicit reconciliation instead of forcing the native safety guard off.
+        self.assertTrue(installed.is_symlink(), "Preserve the last managed link for explicit reconciliation")
+        self.assertEqual(unrelated.read_text(), "Unmanaged local instructions.\n", "Preserve other skills")
 
     def test_skill_same_name_conflicts_survive_failed_install_and_update(self) -> None:
         """Existing unrelated content must not be silently replaced by managed skill links."""
@@ -214,6 +294,170 @@ class InstallationTests(unittest.TestCase):
         self.assertEqual(extra.read_text(), "Do not distribute.\n", "Never discard local work")
         self.assertTrue(installed.is_symlink(), "Do not remove a published connection on validation failure")
         self.assertEqual(self.state.read_bytes(), checkpoint, "Do not rewrite current rules on source failure")
+
+    def test_skill_update_refuses_to_overwrite_an_ignored_local_file(self) -> None:
+        """Upstream tracked additions must not overwrite ignored local files during a fast-forward."""
+        # Install a canonical skill before creating a local file hidden from ordinary Git status.
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        self.install("--update")
+        extra = source / "generated-private.txt"
+        extra.write_text("Private local instructions.\n")
+        with (self.checkout / ".git" / "info" / "exclude").open("a") as excludes:
+            excludes.write("\n/skills/frontend-testing/generated-private.txt\n")
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.checkout,
+                                           env=self.environment)
+        original_state = self.state.read_bytes()
+        original_rules = self.rules.read_bytes()
+
+        # The upstream addition collides with the ignored file during the next scheduled update.
+        remote_extra = self.upstream / extra.relative_to(self.checkout)
+        remote_extra.write_text("Different shared content.\n")
+        self.git("-C", str(self.upstream), "add", str(remote_extra))
+        self.publish("New shared rules.\n")
+        self.install("--update", succeeds=False)
+
+        # Fail the update before changing the ignored file, checkout revision or installed rules.
+        current = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.checkout,
+                                          env=self.environment)
+        self.assertEqual(extra.read_text(), "Private local instructions.\n", "Preserve the ignored local file")
+        self.assertEqual(current, revision, "Do not advance HEAD past an ignored-file collision")
+        self.assertEqual(self.state.read_bytes(), original_state, "Do not publish a new checkpoint")
+        self.assertEqual(self.rules.read_bytes(), original_rules, "Do not overwrite the installed instructions")
+
+    def test_update_refuses_to_overwrite_an_ignored_file_outside_skills(self) -> None:
+        """The Git update itself must protect ignored files outside the checked skill inventory."""
+        self.install()
+        private_file = self.checkout / "local-settings.txt"
+        private_file.write_text("Private local settings.\n")
+        with (self.checkout / ".git" / "info" / "exclude").open("a") as excludes:
+            excludes.write("\n/local-settings.txt\n")
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.checkout,
+                                           env=self.environment)
+        original_state = self.state.read_bytes()
+        original_rules = self.rules.read_bytes()
+
+        # Cause a collision outside the skills tree so only Git's overwrite protection can reject it.
+        remote_file = self.upstream / private_file.name
+        remote_file.write_text("Different shared settings.\n")
+        self.git("-C", str(self.upstream), "add", str(remote_file))
+        self.publish("New shared rules.\n")
+        self.install("--update", succeeds=False)
+
+        # The failed fast-forward may fetch but cannot replace private settings or installed rules.
+        current = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.checkout,
+                                          env=self.environment)
+        self.assertEqual(private_file.read_text(), "Private local settings.\n", "Preserve the ignored local file")
+        self.assertEqual(current, revision, "Do not advance HEAD past an ignored-file collision")
+        self.assertEqual(self.state.read_bytes(), original_state, "Do not publish a new checkpoint")
+        self.assertEqual(self.rules.read_bytes(), original_rules, "Do not overwrite the installed instructions")
+
+    def test_skill_provider_routing_cannot_hide_a_missing_global_skill(self) -> None:
+        """A canonical skill must reach every supported provider, even when native routing says it is synced."""
+        # Skillshare supports provider-specific metadata, but this repository publishes global skills.
+        content = (
+            "---\nname: frontend-testing\ndescription: Test visible regressions.\n"
+            "metadata:\n  targets:\n    - claude\n---\nCanonical behavior.\n"
+        )
+        source = self.publish_skill("frontend-testing", content)
+        claude = self.home / ".claude" / "CLAUDE.md"
+        claude.parent.mkdir()
+        claude.write_text("@../.agents/AGENTS.md\n")
+
+        # A same-name local copy can fool a presence check but does not establish native delivery.
+        local = self.directory / "skills" / source.name / "SKILL.md"
+        local.parent.mkdir(parents=True)
+        local.write_text(content)
+
+        # Native sync honors the restriction; both installer modes must identify the missing global skill.
+        self.install("--update", succeeds=False)
+        self.install("--check", succeeds=False)
+
+        # Verify the successful native delivery and the missing connection that must not be attested.
+        claude_skill = claude.parent / "skills" / source.name
+        self.assertEqual(claude_skill.resolve(strict=True), source, "Native routing delivers the Claude skill")
+        self.assertFalse(local.parent.is_symlink(), "Preserve the same-name unmanaged universal skill")
+        self.assertEqual(local.read_text(), content, "Do not overwrite the universal skill with a routed skill")
+
+    def test_skill_registered_project_prevents_unattended_synchronization(self) -> None:
+        """Global sync must not write registered project directories outside this installer's scope."""
+        # Register a separate checkout using the canonical source; a normal global sync would write to it.
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        self.git("-C", str(self.checkout), "pull", "--ff-only", "origin", "main")
+        self.skillshare("init", "--source", str(source.parent), "--no-copy", "--no-git",
+                        "--no-skill", "--no-targets")
+        project = self.home / "independent-project"
+        self.git("init", "-q", "-b", "main", str(project))
+        self.skillshare("project", "add", str(project), "--target", "claude")
+        config = self.home / ".config" / "skillshare" / "config.yaml"
+        original_config = config.read_bytes()
+        original_projects = json.loads(self.skillshare("project", "list", "--json"))
+        original_targets = json.loads(self.skillshare("target", "list", "--json"))
+        original_excludes = (project / ".git" / "info" / "exclude").read_bytes()
+
+        # Refuse both reconciliation and verification without registering provider targets.
+        self.install("--update", succeeds=False)
+        self.install("--check", succeeds=False)
+
+        # Neither project configuration nor native target ownership may be changed by the failed commands.
+        self.assertEqual(config.read_bytes(), original_config, "Preserve existing Skillshare configuration")
+        self.assertEqual(json.loads(self.skillshare("project", "list", "--json")), original_projects,
+                         "Do not alter registered projects")
+        self.assertEqual(json.loads(self.skillshare("target", "list", "--json")), original_targets,
+                         "Do not register global provider targets before rejecting project synchronization")
+        self.assertFalse((project / ".claude").exists(), "Never write skills into the registered project")
+        self.assertEqual((project / ".git" / "info" / "exclude").read_bytes(), original_excludes,
+                         "Never alter the independent project's Git excludes")
+        self.assertFalse((self.directory / "skills" / source.name).is_symlink(),
+                         "Do not distribute anything through an incompatible configuration")
+
+    def test_skill_existing_foreign_configuration_is_preserved(self) -> None:
+        """Do not replace or synchronize an existing Skillshare configuration with another source."""
+        # Initialize an independently managed Skillshare setup outside the canonical checkout.
+        foreign = self.home / "other" / "skills"
+        foreign_skill = foreign / "foreign-helper" / "SKILL.md"
+        foreign_skill.parent.mkdir(parents=True)
+        foreign_skill.write_text("Foreign instructions.\n")
+        foreign_target = self.home / "foreign-target"
+        foreign_target.mkdir()
+        self.skillshare("init", "--source", str(foreign), "--no-copy", "--no-git",
+                        "--no-skill", "--no-targets")
+        self.skillshare("target", "add", "foreign-target", str(foreign_target))
+        config = self.home / ".config" / "skillshare" / "config.yaml"
+        original_config = config.read_bytes()
+
+        # A different existing source needs explicit adoption, not automatic replacement.
+        canonical = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        self.install("--update", succeeds=False)
+        self.install("--check", succeeds=False)
+
+        # Leave the foreign setup untouched, and do not claim distribution from the canonical source.
+        self.assertEqual(config.read_bytes(), original_config, "Preserve the existing Skillshare configuration")
+        self.assertEqual(foreign_skill.read_text(), "Foreign instructions.\n", "Preserve the foreign skill")
+        self.assertFalse((foreign_target / foreign_skill.parent.name).exists(),
+                         "Do not synchronize unrelated Skillshare targets")
+        self.assertFalse((self.directory / "skills" / canonical.name).is_symlink(),
+                         "Do not bypass the incompatible source configuration")
+
+    def test_skill_missing_dependency_reports_failure_without_distributing(self) -> None:
+        """Report the missing manager without implicitly installing an executable or publishing links."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        self.git("-C", str(self.checkout), "pull", "--ff-only", "origin", "main")
+
+        # Give the installer its Git dependency but keep Skillshare off this command's PATH.
+        git_binary = shutil.which("git")
+        self.assertIsNotNone(git_binary, "Git is required to exercise the installer")
+        binaries = self.home / "git-only-bin"
+        binaries.mkdir()
+        (binaries / "git").symlink_to(git_binary)
+        self.environment["PATH"] = str(binaries)
+        output = self.install(succeeds=False)
+
+        # Fail with a dependency diagnostic, not an untracked or silently distributed skill.
+        self.assertIn("install Skillshare", output, "Explain how to install the missing dependency")
+        self.assertFalse((self.home / ".config" / "skillshare" / "config.yaml").exists(),
+                         "Do not fabricate Skillshare configuration without its executable")
+        self.assertFalse((self.directory / "skills" / source.name).is_symlink(),
+                         "Do not bypass the missing dependency with custom link creation")
 
     def test_skill_recovery_preview_is_read_only_and_approved_recovery_installs_links(self) -> None:
         """Recovery must not publish skills during preview but must repair links after approval."""

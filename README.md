@@ -22,7 +22,7 @@ Run these commands from the checkout root. Preview local edits before installing
 
 Edit private preferences in `~/.agents/personal.md`. The installer combines them with committed public standards in `~/.agents/AGENTS.md`. Without private preferences it installs only public rules. Direct edits to the generated file block subsequent installs until you [promote edits](#promote-edits-from-installed-rules) or [recover your changes](#recover-your-changes).
 
-With Git and Python 3.9 or later, run these commands once. If you already have a checkout, skip the clone and replace `$HOME/.agents/agent-standards` with its actual path in every command, including updates. For an older checkout, follow the [one-time upgrade](#one-time-upgrade) first.
+With Git, Python 3.9 or later and [Skillshare](https://skillshare.runkids.cc/), run these commands once. Install Skillshare first (on macOS, `brew install skillshare`; on Linux follow its official installation guide). If you already have a checkout, skip the clone and replace `$HOME/.agents/agent-standards` with its actual path in every command, including updates. For an older checkout, follow the [one-time upgrade](#one-time-upgrade) first.
 
 ```sh
 git clone https://github.com/AlexMaskovyak/agent-standards.git "$HOME/.agents/agent-standards"
@@ -72,49 +72,106 @@ following documented global skill discovery directories:
 | Antigravity, if native Gemini or T3 Antigravity is detected | `~/.gemini/config/skills/` |
 | Each detected T3 Antigravity profile | `~/.t3/userdata/providers/antigravity/<profile>/config/skills/` |
 
-Each managed skill is a directory symlink to its canonical checkout directory.
-Unrelated installed skills are untouched. A same-name unmanaged directory or
-incorrect link is reported, never overwritten. Inspect and preserve it outside
-the discovery directory before retrying if you want the canonical skill to
-take precedence. The installer repairs missing managed links and retires only
-exact links to removed canonical skills. Symlinked discovery roots that
-resolve inside home and do not overlap the checkout are supported, including
-T3 profiles sharing the native Gemini root.
+[Skillshare](https://github.com/runkids/skillshare) owns skill distribution,
+conflict handling and synchronization diagnostics. The installer uses the
+normal global Skillshare configuration (`~/.config/skillshare/config.yaml`,
+or the configured XDG directory). It initializes an absent configuration
+with the canonical checkout's `skills/` directory as source, without
+importing local skills, installing bundled skills or initializing another
+Git repository. It registers missing detected targets in merge mode
+(per-skill directory links), including T3 profiles. Existing safe merge or
+copy targets are preserved; an unrelated source, unsafe target, whole-folder
+symlink mode, or filters on required targets are reported rather than
+silently changing the configuration. Global Skillshare sync also writes to
+registered projects, so the installer refuses a configuration with registered
+projects rather than modifying project files from a global scheduled job.
 
-The existing 15-minute macOS updater fetches skills and standards together,
-including additions, removals and newly detected profiles, even when the rules
-have not changed. There is no separate service. An older already-running
-installer may need the next scheduled run after fetching this release to
-create the links. Use the same command to check skills and rules:
+Unrelated local skills are preserved and same-name conflicts are reported
+by Skillshare. Inspect the conflict with `skillshare diff -g`; choose how to
+reconcile it before retrying. The installer never runs `sync --force`.
+Skillshare normally retires managed skills removed from a nonempty source;
+if the last skill is removed it deliberately preserves the old targets to
+protect against an unavailable source. The check reports this condition
+rather than forcing deletion. Inspect and explicitly reconcile it with
+Skillshare before continuing. Symlinked discovery roots resolving inside
+home and outside the checkout are supported, including T3 profiles sharing
+the native Gemini root. Deleted provider directories with an exact
+installer-registered target are removed through Skillshare after complete
+discovery; existing or ambiguous targets require review rather than forcibly
+removing files or recreating a deleted provider.
+
+### One-time upgrade and automatic updates
+
+On macOS install the external CLI once (tested with Skillshare v0.38.10):
 
 ```sh
+brew install skillshare
+python3 "$HOME/.agents/agent-standards/install.py" --update
+python3 "$HOME/.agents/agent-standards/install.py" --update
 python3 "$HOME/.agents/agent-standards/install.py" --check
 ```
 
-Check is read-only and reports a nonzero exit for missing or incorrect managed
-links, unsafe roots or source drift. The installer checks the committed source
-inventory and refuses a dirty checkout, feature branch or detached HEAD during
-installation, update, approved recovery and verification; no unrelated skills
-are compared, copied or deleted. Because the symlinks point at the live
-checkout, develop skills in a separate checkout or worktree and merge changes
-to main. The AGENTS.md-only promotion workflow may temporarily use a branch
-in the installation checkout; do not edit skills on that branch and return
-to main before installation or verification. Existing links immediately expose checkout changes,
-including local edits or invalid updates before the installer can detect them.
-New links are created during reconciliation. This is deliberate: skills need no
-private overlay or generated copies like AGENTS.md.
+The second update ensures a newly fetched installer runs the new integration,
+even when the first invocation began with old code. If Skillshare already
+has a different source configured, stop and review its source and targets;
+do not reset or overwrite an existing configuration. The installer reports
+this conflict. See [Skillshare source configuration](https://skillshare.runkids.cc/docs/understand/source-and-targets/).
 
-These checks verify the listed local filesystem discovery paths, not that a running model
-actually activated a skill. Restart or open a new local agent session to
-refresh cached skill inventories if needed. Custom provider homes, remote
-hosts and hosted ChatGPT skill copies are outside this local installer's
-authority. A project skill or higher-priority provider-specific skill with the
-same name can shadow a managed skill (for Antigravity, e.g.
-`~/.gemini/antigravity-cli/skills/` or `~/.gemini/skills/`); these alternate
-roots are not managed by this installer. For Codex skill discovery see
-[Codex skills](https://developers.openai.com/codex/skills/); for Claude see
-[Claude Code skills](https://code.claude.com/docs/en/skills);
-for Antigravity see [Antigravity skills](https://antigravity.google/docs/skills/).
+The existing 15-minute macOS updater now calls Skillshare through the same
+installer; the existing launchd PATH includes the Homebrew binary directory.
+There is no separate updater or unattended CLI installation. Keep the CLI
+available to launchd (default Homebrew installation and default XDG config
+location). The updater fetches and fast-forwards canonical Git, then calls
+Skillshare sync and diff, even if the rules have not changed. It does not
+call Skillshare pull, push, collect, upgrade or sync --all: those operations
+have broader scope. The existing private-rule composition and assistant
+instruction/runtime connection checks are unchanged.
+
+```sh
+python3 "$HOME/.agents/agent-standards/install.py" --check
+skillshare status -g
+skillshare diff -g
+python3 "$HOME/.agents/agent-standards/auto_update.py" --status
+```
+
+The check is read-only and fails on missing targets, canonical source drift,
+unresolved Skillshare differences, or a canonical skill excluded by per-skill
+routing from a required global target. The installer checks the committed
+source inventory and exact bytes, rejects a dirty checkout, feature branch
+or detached HEAD, and refuses to overwrite ignored local files during Git
+fast-forward. Existing symlinked skills immediately expose checkout changes,
+even local edits, before verification detects them; develop skills in a
+separate checkout/worktree and merge the reviewed changes to main. The
+AGENTS.md-only promotion workflow may temporarily use a branch in the
+installation checkout; return to main before install or check.
+
+### Contribute skills
+
+Use Skillshare's native collection preview to identify locally authored
+skills rather than building a second collection tool:
+
+```sh
+skillshare collect --all --dry-run -g
+```
+
+Review the selected files and classify private or project-only material
+before collecting. Collection writes the configured source; subsequent sync connects the
+collected resources to targets. Do not automatically collect from all targets or
+force conflicts. Work on an intentional review branch, preserve local
+content, and commit only approved shared resources in a normal PR; do not
+use Skillshare push to bypass review. Merge to main, return the installation
+checkout to clean main, and allow the existing updater to distribute it.
+The scheduler refuses dirty or non-main checkouts rather than publishing
+them. Do not put personal instructions or credentials in the shared skills
+source.
+
+These checks verify local configuration and Skillshare-reported discovery
+paths, not that a running model activated a skill. Restart or open a new
+agent session if its skill inventory is cached. Additional provider homes
+can be registered with `skillshare target add`; custom project skill
+precedence and hosted ChatGPT skill copies are outside the local installer's
+authority. See [Skillshare sync](https://skillshare.runkids.cc/docs/reference/commands/sync/)
+and [Skillshare sync modes](https://skillshare.runkids.cc/docs/understand/sync-modes/).
 
 ## Verify assistant connections
 
@@ -461,3 +518,15 @@ When finished, remove only the printed demo directory using your file manager. C
 ## Test the installer
 
 From the repository root run `python3 -B -m unittest -v`. Tests use temporary homes and local Git repositories. They leave your installed rules unchanged.
+
+### Installer integration tests
+
+Install Skillshare v0.38.10 (or a compatible current release) on PATH before
+running the standard-library test suite:
+
+```sh
+python3 -B -m unittest -q
+```
+
+The integration tests run the actual CLI using temporary homes, repositories
+and XDG directories; they do not sync your real configuration.

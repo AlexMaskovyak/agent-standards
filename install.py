@@ -17,6 +17,7 @@ from hashlib import sha256
 import json
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -70,6 +71,7 @@ def main() -> None:
 
     # Refresh the public source only after validating the old installation.
     if options.update:
+        committed_skill_names(revision, CHECKOUT / "skills")
         update_main()
         revision = commit_id("HEAD")
         standards = public_rules(revision)
@@ -109,39 +111,258 @@ def require_managed_skills(valid: bool) -> None:
 
 
 def sync_managed_skills(revision: str, apply: bool) -> bool:
-    """Verify committed skills at detected discovery roots; create or retire owned links if apply.
+    """Use Skillshare to reconcile or verify committed global skills.
 
-    revision is the installed Git commit. False is read-only. Never replace a
-    same-name unmanaged path, even if its contents match. Report failures and
-    return False after checking the remaining roots.
+    revision identifies the installed Git commit; apply permits configuring
+    detected targets and running normal sync, never force or collection.
     """
-    # Establish the source before touching any provider's discovery directory.
+    # Keep Git and instruction governance in the existing installer.
     require_main_branch()
     source = CHECKOUT / "skills"
     names = committed_skill_names(revision, source)
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    config = config_home / "skillshare" / "config.yaml"
+    config_exists = config.exists() or config.is_symlink()
+    if not names and not config_exists:
+        return True
+
+    # Never install an executable or replace somebody else's configuration unattended.
+    binary = shutil.which("skillshare")
+    if not binary:
+        print("Managed skills need attention: install Skillshare (brew install skillshare).")
+        return False
     home = Path.home().resolve()
     discovery = skill_discovery_roots(home)
-    roots = discovery.roots
-    if not names and not source.exists():
-        # Still inspect roots for links to retired skills.
-        roots = [root for root in roots if root.exists() or root.is_symlink()]
+    roots = safe_skill_roots(home, discovery.roots)
+    all_roots_safe = len(roots) == len(discovery.roots)
+    discovery_complete = all_roots_safe and not discovery.failed
 
-    # Serialise link writes with other installer actions; checks remain read-only.
-    if apply and roots:
-        try:
+    # Serialize configuration and sync; check never initializes missing configuration.
+    try:
+        if apply:
             with installation_lock(runtime_observation=True):
                 clean_checkout()
                 require_main_branch()
                 if commit_id("HEAD") != revision:
                     sys.exit("Skill source revision changed during installation. Retry.")
-                problems = inspect_skill_roots(home, roots, source, names, apply=True)
-        except RuntimeError:
-            # A competing installer may already have connected every skill.
-            print("Skill writes deferred: another installer is active. Checking existing links.")
-            problems = inspect_skill_roots(home, roots, source, names, apply=False)
-    else:
-        problems = inspect_skill_roots(home, roots, source, names, apply=False)
-    return not problems and not discovery.failed
+                valid = reconcile_skillshare(binary, config, source, names, roots, apply=True,
+                                             discovery_complete=discovery_complete)
+        else:
+            valid = reconcile_skillshare(binary, config, source, names, roots, apply=False,
+                                         discovery_complete=discovery_complete)
+    except RuntimeError:
+        print("Skillshare writes deferred: another installer is active. Checking existing configuration.")
+        valid = reconcile_skillshare(binary, config, source, names, roots, apply=False,
+                                         discovery_complete=discovery_complete)
+    return valid and discovery_complete
+
+
+def skillshare(binary: str, *arguments: str) -> bytes:
+    """Run the installed CLI in global, noninteractive mode and return stdout.
+
+    binary is the resolved executable; arguments are native subcommand flags.
+    Disable background version checks. Propagate a failed command with diagnostics.
+    """
+    # The launchd job must not prompt, fetch releases or interpret shell syntax.
+    environment = dict(os.environ, SKILLSHARE_AUTO_UPDATE_CHECK="false")
+    result = subprocess.run([binary, *arguments, "-g"], stdin=subprocess.DEVNULL,
+                            capture_output=True, env=environment, cwd=CHECKOUT)
+    if result.returncode:
+        message = result.stderr.decode("utf-8", errors="replace").strip()
+        if not message:
+            message = result.stdout.decode("utf-8", errors="replace").strip()
+        raise OSError(f"Skillshare {' '.join(arguments)} failed: {message}")
+    return result.stdout
+
+
+def reconcile_skillshare(
+    binary: str, config: Path, source: Path, names: set[str], roots: list[Path], apply: bool,
+    discovery_complete: bool
+) -> bool:
+    """Configure the canonical source and missing targets, then use native sync/diff.
+
+    config names the global Skillshare configuration; source and names have
+    been validated against Git. roots contains safe discovery directories.
+    apply is False for a check with no configuration or skill writes.
+    discovery_complete permits retiring targets only after complete discovery.
+    """
+    # Initialize only an absent config; do not import provider-local files or create a nested repo.
+    try:
+        config_exists = config.exists() or config.is_symlink()
+        if not config_exists:
+            if not apply:
+                print("Managed skills need attention: Skillshare is not configured; run --update.")
+                return False
+            skillshare(binary, "init", "--source", str(source), "--no-copy", "--no-git",
+                       "--no-skill", "--no-targets", "--mode", "merge")
+
+        # Accept existing configuration only if it already uses this canonical source.
+        status = json.loads(skillshare(binary, "status", "--json"))
+        configured_source = Path(status["source"]["path"]).expanduser().resolve()
+        if configured_source != source:
+            print(f"Managed skills need attention: Skillshare source is {configured_source}; expected {source}.")
+            return False
+        if status["skill_count"] != len(names):
+            print("Managed skills need attention: Skillshare's discovered skill count differs from Git.")
+            return False
+
+        # Global sync also reaches registered repositories, which this global installer does not own.
+        projects = json.loads(skillshare(binary, "project", "list", "--json"))["projects"]
+        if projects:
+            print("Managed skills need attention: Skillshare has registered projects; "
+                  "global automatic sync would modify their files. Review configuration first.")
+            return False
+
+        # Only register missing roots; Skillshare owns the actual links, checksums and manifests.
+        targets = json.loads(skillshare(binary, "target", "list", "--json"))["targets"]
+        configured_names = configure_skill_targets(binary, roots, targets, apply, discovery_complete)
+        if configured_names is None:
+            return False
+        if apply:
+            skillshare(binary, "sync", "--json")
+        return verify_skillshare_diff(binary, roots, names, configured_names)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"Managed skills need attention: {error}")
+        return False
+
+
+def safe_skill_roots(home: Path, roots: list[Path]) -> list[Path]:
+    """Resolve provider directories under home, omitting unsafe roots with diagnostics.
+
+    home is the resolved user directory. Return one resolved entry per safe
+    input; preserve aliases so callers can detect discovery failures.
+    """
+    # Never allow provider configuration to redirect writes into the checkout or outside home.
+    safe = []
+    for root in roots:
+        try:
+            resolved = root.resolve()
+            outside_home = resolved == home or not resolved.is_relative_to(home)
+            overlaps_checkout = resolved.is_relative_to(CHECKOUT) or CHECKOUT.is_relative_to(resolved)
+            if outside_home or overlaps_checkout:
+                raise OSError("unsafe skill discovery root")
+            safe.append(resolved)
+        except (OSError, RuntimeError) as error:
+            print(f"Managed skills need attention: {root}: {error}")
+    return safe
+
+
+def configure_skill_targets(
+    binary: str, roots: list[Path], targets: list[dict], apply: bool, discovery_complete: bool
+) -> Optional[set[str]]:
+    """Check configured targets and optionally register absent supported directories.
+
+    Existing names, filters and modes remain untouched. Refuse unsafe or
+    incompatible enabled targets rather than invoking a potentially destructive sync.
+    discovery_complete permits retirement of absent installer-registered provider roots.
+    Return enabled target names or None when configuration cannot be verified.
+    """
+    # Sync operates on all enabled global targets, including ones configured by the user.
+    home = Path.home().resolve()
+    enabled = [target for target in targets if target["skillsEnabled"]]
+    paths = [Path(target["path"]) for target in enabled]
+    safe_paths = safe_skill_roots(home, paths)
+    if len(safe_paths) != len(paths):
+        return None
+    configured = set()
+    used_names = {target["name"] for target in targets}
+    enabled_names = {target["name"] for target in enabled}
+    for path, target in zip(safe_paths, enabled):
+        # Native sync otherwise recreates a deleted provider directory.
+        retired = path not in roots and target["name"] == skill_target_name(home, path)
+        if retired:
+            missing = not path.exists() and not path.is_symlink()
+            may_retire = apply and discovery_complete and missing
+            if not may_retire:
+                print(f"Managed skills need attention: no detected provider for {path}; "
+                      f"review Skillshare target {target['name']}.")
+                return None
+            skillshare(binary, "target", "remove", target["name"])
+            enabled_names.remove(target["name"])
+            used_names.remove(target["name"])
+            continue
+        configured.add(path)
+        if target["mode"] not in ("merge", "copy"):
+            print(f"Managed skills need attention: {path} requires merge or copy mode.")
+            return None
+        filtered = bool(target["include"] or target["exclude"])
+        invalid_required_target = path in roots and (filtered or target["targetNaming"] != "flat")
+        if invalid_required_target:
+            print(f"Managed skills need attention: {path} excludes or renames canonical skills.")
+            return None
+
+    # One physical directory needs one target, even when T3 aliases another provider's root.
+    valid = True
+    for root in sorted(set(roots)):
+        if root in configured:
+            continue
+        if not apply:
+            print(f"Managed skills need attention: Skillshare target missing for {root}")
+            valid = False
+            continue
+        name = skill_target_name(home, root)
+        if name in used_names:
+            print(f"Managed skills need attention: Skillshare target name already in use: {name}")
+            valid = False
+            continue
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            skillshare(binary, "target", "add", name, str(root))
+            # An existing global configuration might otherwise default to whole-directory links.
+            skillshare(binary, "target", name, "--mode", "merge")
+            used_names.add(name)
+            enabled_names.add(name)
+        except OSError as error:
+            print(f"Managed skills need attention: {root}: {error}")
+            valid = False
+    return enabled_names if valid else None
+
+
+def skill_target_name(home: Path, root: Path) -> str:
+    """Return a native target name, or a stable name for an isolated T3 directory."""
+    native = {
+        home / ".agents" / "skills": "universal",
+        home / ".claude" / "skills": "claude",
+        home / ".gemini" / "config" / "skills": "antigravity",
+    }
+    if root in native:
+        return native[root]
+    return "t3-antigravity-" + sha256(os.fsencode(root)).hexdigest()[:12]
+
+
+def verify_skillshare_diff(
+    binary: str, roots: list[Path], names: set[str], expected_targets: set[str]
+) -> bool:
+    """Verify native sync status without rewriting targets, ignoring unrelated local skills.
+
+    Skillshare reports local-only resources separately from actionable drift;
+    an empty-source preservation warning is not convergence. expected_targets
+    contains every enabled target that must be represented in native results.
+    """
+    # Native diff distinguishes local overrides, missing and stale managed resources.
+    results = json.loads(skillshare(binary, "diff", "--json"))["targets"]
+    reported = {target["name"] for target in results}
+    valid = expected_targets.issubset(reported)
+    if not valid:
+        print("Managed skills need attention: Skillshare diff omitted configured targets.")
+    for target in results:
+        retained_empty = any(item["name"] == "(empty source folder)" for item in target["items"])
+        if not target["synced"] or retained_empty:
+            print(f"Managed skills need attention: {target['name']}; run skillshare diff -g.")
+            valid = False
+    # Native diff can report convergence even if per-skill routing excludes a global target.
+    # Require an actual managed count for each required directory, not just a matching local copy.
+    status = json.loads(skillshare(binary, "status", "--json"))
+    counts = {Path(target["path"]).resolve(): target["synced_count"]
+              for target in status["targets"] if target["skills_enabled"]}
+    for root in roots:
+        if counts.get(root) != len(names):
+            print(f"Managed skills need attention: {root} does not expose all {len(names)} canonical skills.")
+            valid = False
+    if valid:
+        for root in roots:
+            print(f"Managed skills verified: {root} ({len(names)} skills)")
+    return valid
 
 
 def committed_skill_names(revision: str, source: Path) -> set[str]:
@@ -224,69 +445,6 @@ def skill_discovery_roots(home: Path) -> SkillDiscovery:
         roots.append(gemini / "config" / "skills")
     roots.extend(profile / "config" / "skills" for profile in detected)
     return SkillDiscovery(roots, failed)
-
-
-def inspect_skill_roots(home: Path, roots: list[Path], source: Path, names: set[str], apply: bool) -> bool:
-    """Return whether any discovery root fails verification; optionally reconcile owned links.
-
-    Resolve root aliases once, rejecting escapes from home or overlaps with the
-    checkout. Continue checking independent roots after filesystem errors.
-    """
-    problems = False
-    checked = set()
-    for root in roots:
-        try:
-            resolved = root.resolve()
-            outside_home = resolved == home or not resolved.is_relative_to(home)
-            overlaps_checkout = resolved.is_relative_to(CHECKOUT) or CHECKOUT.is_relative_to(resolved)
-            if outside_home or overlaps_checkout:
-                raise OSError("unsafe skill discovery root")
-            if resolved not in checked:
-                if apply and names:
-                    resolved.mkdir(parents=True, exist_ok=True)
-                failed = inspect_skill_links(resolved, source, names, apply)
-                problems = problems or failed
-                if not failed:
-                    checked.add(resolved)
-            if resolved in checked:
-                print(f"Managed skills verified: {root} ({len(names)} skills)")
-        except (OSError, RuntimeError) as error:
-            print(f"Managed skills need attention: {root}: {error}")
-            problems = True
-    return problems
-
-
-def inspect_skill_links(root: Path, source: Path, names: set[str], apply: bool) -> bool:
-    """Check individual links at root and return whether any need attention.
-
-    apply permits creation of absent links and deletion of exact owned links
-    for retired names. Never replace existing unrelated directories or links.
-    """
-    # Each skill is independently linked; other skills in the root remain untouched.
-    problems = False
-    for name in sorted(names):
-        link = root / name
-        target = source / name
-        if apply and not link.exists() and not link.is_symlink():
-            link.symlink_to(target, target_is_directory=True)
-        if not links_to_shared_rules(link, target):
-            print(f"Managed skill needs attention: {link} must link to {target}")
-            problems = True
-
-    # Remove only exact absolute links originally created by this installer.
-    if not root.exists():
-        return problems
-    for link in root.iterdir():
-        if link.name in names or not link.is_symlink():
-            continue
-        if os.readlink(link) != str(source / link.name):
-            continue
-        if apply:
-            link.unlink()
-        else:
-            print(f"Retired managed skill needs attention: {link}")
-            problems = True
-    return problems
 
 
 @dataclass(frozen=True)
@@ -1234,7 +1392,7 @@ def update_main() -> None:
     local_commits = git("rev-list", "--max-count=1", f"{target}..HEAD")
     if local_commits:
         sys.exit("Local main has separate commits. Inspect git log before retrying.")
-    git("merge", "--ff-only", target)
+    git("merge", "--ff-only", "--no-overwrite-ignore", target)
 
 
 def commit_id(reference: str) -> str:
