@@ -232,7 +232,7 @@ def reconcile_skillshare(
 
         # Accept existing configuration only if it already uses this canonical source.
         status = json.loads(skillshare(query_command, "status", "--json"))
-        configured_source = Path(status["source"]["path"]).expanduser().resolve()
+        configured_source = (CHECKOUT / Path(status["source"]["path"]).expanduser()).resolve()
         if configured_source != source:
             print(f"Managed skills need attention: Skillshare source is {configured_source}; expected {source}.")
             return False
@@ -295,7 +295,8 @@ def configure_skill_targets(
     # Sync operates on all enabled global targets, including ones configured by the user.
     home = Path.home().resolve()
     enabled = [target for target in targets if target["skillsEnabled"]]
-    paths = [Path(target["path"]) for target in enabled]
+    # The native CLI interprets relative configured paths from CHECKOUT, not the installer's caller.
+    paths = [CHECKOUT / Path(target["path"]) for target in enabled]
     safe_paths = safe_skill_roots(home, paths)
     if len(safe_paths) != len(paths):
         return None
@@ -304,10 +305,11 @@ def configure_skill_targets(
     enabled_names = {target["name"] for target in enabled}
     for path, target in zip(safe_paths, enabled):
         # Native sync otherwise recreates a deleted provider directory.
-        retired = path not in roots and target["name"] == skill_target_name(home, path)
-        if retired:
-            missing = not path.exists() and not path.is_symlink()
-            may_retire = apply and discovery_complete and missing
+        undiscovered = path not in roots
+        missing = not path.exists() and not path.is_symlink()
+        installer_named = target["name"] == skill_target_name(home, path)
+        if undiscovered and (missing or installer_named):
+            may_retire = apply and discovery_complete and missing and installer_named
             if not may_retire:
                 print(f"Managed skills need attention: no detected provider for {path}; "
                       f"review Skillshare target {target['name']}.")
@@ -389,7 +391,7 @@ def verify_skillshare_diff(
     # Native diff can report convergence even if per-skill routing excludes a global target.
     # Require an actual managed count for each required directory, not just a matching local copy.
     status = json.loads(skillshare(command, "status", "--json"))
-    counts = {Path(target["path"]).resolve(): target["synced_count"]
+    counts = {(CHECKOUT / Path(target["path"])).resolve(): target["synced_count"]
               for target in status["targets"] if target["skills_enabled"]}
     for root in roots:
         if counts.get(root) != len(names):

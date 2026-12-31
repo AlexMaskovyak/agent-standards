@@ -214,6 +214,65 @@ class InstallationTests(unittest.TestCase):
                 self.assertEqual(custom_config.read_bytes(), original_config, "Preserve existing configured targets")
                 self.assertFalse(default_config.exists(), "Never initialize an unused default configuration")
 
+    def test_skill_relative_target_cannot_bypass_checkout_write_protection(self) -> None:
+        """Skillshare resolves configured target paths from the checkout, not the caller's directory."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        self.install("--update")
+        config = self.home / ".config" / "skillshare" / "config.yaml"
+        existing_home_directory = self.home / "some-custom"
+        existing_home_directory.mkdir()
+        private_file = existing_home_directory / "local.txt"
+        private_file.write_text("Local content.\n")
+        unsafe_checkout_target = self.checkout / existing_home_directory.name
+        shared_root = self.directory / "skills"
+
+        # The relative target appears safe from the caller's home, but native sync runs in the checkout.
+        config.write_text(f"sources:\n  skills: {source.parent}\nmode: merge\ntargets:\n"
+                          f"  universal:\n    skills:\n      path: {shared_root}\n      mode: merge\n"
+                          f"  custom:\n    skills:\n      path: {existing_home_directory.name}\n      mode: merge\n")
+        original_config = config.read_bytes()
+        self.assertFalse(unsafe_checkout_target.exists(), "The checkout must start without the unsafe target")
+
+        # Reject the unsafe path before either operation can create files in either directory.
+        for option in ("--check", "--update"):
+            with self.subTest(option=option):
+                self.install(option, succeeds=False)
+                self.assertFalse(unsafe_checkout_target.exists(), "Do not create a target inside the checkout")
+                self.assertEqual(config.read_bytes(), original_config, "Preserve the rejected configuration")
+                self.assertEqual(list(existing_home_directory.iterdir()), [private_file],
+                                 "Never synchronize into the caller-relative directory")
+                self.assertEqual(private_file.read_text(), "Local content.\n", "Preserve local content")
+                self.assertEqual((shared_root / source.name).resolve(strict=True), source,
+                                 "Preserve the existing canonical skill connection")
+
+    def test_skill_relative_source_and_safe_targets_use_checkout_working_directory(self) -> None:
+        """Checkout-relative configuration paths must work when their resolved targets are safe."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        self.install("--update")
+        config = self.home / ".config" / "skillshare" / "config.yaml"
+        shared_root = self.directory / "skills"
+        custom_root = self.home / "custom-target"
+        custom_root.mkdir()
+        relative_source = os.path.relpath(source.parent, self.checkout)
+        relative_shared = os.path.relpath(shared_root, self.checkout)
+        relative_custom = os.path.relpath(custom_root, self.checkout)
+
+        # Use native Skillshare's checkout-relative source and target configuration paths.
+        config.write_text(f"sources:\n  skills: {relative_source}\nmode: merge\ntargets:\n"
+                          f"  universal:\n    skills:\n      path: {relative_shared}\n      mode: merge\n"
+                          f"  custom:\n    skills:\n      path: {relative_custom}\n      mode: copy\n")
+        original_config = config.read_bytes()
+
+        # An existing safe user target should receive the canonical skill without path rewrites.
+        self.install("--check", succeeds=False)
+        self.install("--update")
+        self.install("--check")
+        self.assertEqual(config.read_bytes(), original_config, "Preserve relative configured paths")
+        self.assertEqual((shared_root / source.name).resolve(strict=True), source,
+                         "Continue using the canonical shared provider's link")
+        self.assertEqual((custom_root / source.name / "SKILL.md").read_text(), "Canonical behavior.\n",
+                         "The native copy target must receive the skill at the checkout-relative path")
+
     def test_skill_operations_preserve_legacy_foreign_configuration_and_registry(self) -> None:
         """Reject a foreign source without migrating its legacy configuration or registry in place."""
         self.publish_skill("frontend-testing", "Canonical behavior.\n")
@@ -276,6 +335,44 @@ class InstallationTests(unittest.TestCase):
         for root in roots[:-1]:
             self.assertEqual((root / source.name).resolve(strict=True), source,
                              f"Preserve the other active provider skill at {root}")
+
+    def test_skill_missing_user_named_profile_target_is_preserved_without_recreation(self) -> None:
+        """Require explicit reconciliation of a user-named target after its T3 profile is removed."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        self.git("-C", str(self.checkout), "pull", "--ff-only", "origin", "main")
+        roots = self.connect_skill_providers()
+        removed_root = roots[-1]
+        removed_root.mkdir()
+        profile = removed_root.parents[1]
+        target_name = "my-custom-profile"
+
+        # Register an active provider using a user-selected Skillshare target name.
+        self.skillshare("init", "--source", str(source.parent), "--no-copy", "--no-git",
+                        "--no-skill", "--no-targets", "--mode", "merge")
+        self.skillshare("target", "add", target_name, str(removed_root))
+        self.install("--update")
+        self.install("--check")
+        self.assertEqual((removed_root / source.name).resolve(strict=True), source,
+                         "An active custom-named provider must receive the canonical skill")
+        config = self.home / ".config" / "skillshare" / "config.yaml"
+        original_config = config.read_bytes()
+
+        # The user owns this configured target; a deleted profile must not be recreated or deregistered.
+        shutil.rmtree(profile)
+        for option in ("--check", "--update"):
+            with self.subTest(option=option):
+                self.install(option, succeeds=False)
+                self.assertFalse(profile.exists(), "Never recreate a deleted user-named profile")
+                self.assertEqual(config.read_bytes(), original_config, "Preserve user-owned target settings")
+                for root in roots[:-1]:
+                    self.assertEqual((root / source.name).resolve(strict=True), source,
+                                     f"Preserve the other active provider skill at {root}")
+
+        # The unresolved user registration must remain available for explicit reconciliation.
+        targets = json.loads(self.skillshare("target", "list", "--json"))["targets"]
+        configured_paths = {target["name"]: Path(target["path"]).resolve() for target in targets}
+        self.assertEqual(configured_paths.get(target_name), removed_root,
+                         "Keep the custom registration for the user to review")
 
     def test_skill_dangling_profile_symlink_is_retired_without_recreating_destination(self) -> None:
         """A deleted destination behind an existing T3 profile alias is no longer an active provider."""

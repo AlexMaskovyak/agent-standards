@@ -100,8 +100,11 @@ Skillshare before continuing. Symlinked discovery roots resolving inside
 home and outside the checkout are supported, including T3 profiles sharing
 the native Gemini root. Deleted provider directories with an exact
 installer-registered target are removed through Skillshare after complete
-discovery; existing or ambiguous targets require review rather than forcibly
-removing files or recreating a deleted provider.
+discovery. Missing, undiscovered targets with user-assigned names and
+existing installer-named directories without a detected provider require
+review; the installer will not remove them or recreate a deleted directory.
+Relative source and target paths in Skillshare's configuration are interpreted
+from the checkout, just as they are by the CLI during installation.
 
 ### One-time upgrade and automatic updates
 
