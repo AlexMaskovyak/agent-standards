@@ -43,6 +43,8 @@ def job_definition(installer: Path, python: Path, log: Path) -> dict:
         "StandardErrorPath": str(log),
         "EnvironmentVariables": {
             "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ASKPASS": "/usr/bin/false",
+            "SSH_ASKPASS": "/usr/bin/false",
             "GIT_SSH_COMMAND": "/usr/bin/ssh -o BatchMode=yes -o ConnectTimeout=15",
             "PATH": EXECUTABLE_SEARCH_PATH,
         },

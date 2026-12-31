@@ -47,6 +47,10 @@ class SchedulerTests(unittest.TestCase):
             self.assertTrue(job["RunAtLoad"], "Refresh rules on login")
             self.assertEqual(job["EnvironmentVariables"]["GIT_TERMINAL_PROMPT"], "0",
                              "Prevent Git from waiting for interactive credentials")
+            self.assertEqual(job["EnvironmentVariables"]["GIT_ASKPASS"], "/usr/bin/false",
+                             "Override configured GUI Git askpass helpers")
+            self.assertEqual(job["EnvironmentVariables"]["SSH_ASKPASS"], "/usr/bin/false",
+                             "Override configured GUI SSH askpass helpers")
             self.assertIn("BatchMode=yes", job["EnvironmentVariables"]["GIT_SSH_COMMAND"],
                           "Prevent SSH from waiting on a prompt")
             commands = [call.args[0] for call in run.call_args_list]

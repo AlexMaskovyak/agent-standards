@@ -115,6 +115,93 @@ class InstallationTests(unittest.TestCase):
         self.install()
         self.install("--check")
 
+    def test_recover_untracked_legacy_installation_with_backup(self) -> None:
+        """Reconcile unmatched active rules only on approval; retain the originals privately."""
+        original = b"Check regressions.\n\nUntracked local instruction.\n"
+        self.rules.write_bytes(original)
+        self.private.write_text("Use local tools.\n")
+        expected = b"Check regressions.\n\nUse local tools.\n"
+
+        preview = self.install("--recover", "--dry-run")
+        self.assertIn("-Untracked local instruction.", preview, "Show what will leave active rules")
+        self.assertIn("+Use local tools.", preview, "Show what will enter active rules")
+        self.assertEqual(self.rules.read_bytes(), original, "Preview must preserve active rules")
+        self.assertFalse(self.state.exists(), "Preview must not create a checkpoint")
+        self.assertEqual(list(self.directory.glob("recovery-*")), [], "Preview must not write backups")
+
+        self.install("--recover", succeeds=False, answer="cancel\n")
+        self.assertEqual(self.rules.read_bytes(), original, "Cancellation must preserve rules")
+        self.assertFalse(self.state.exists(), "Cancellation must not create a checkpoint")
+        self.install("--recover", answer="recover\n")
+        self.install("--check")
+        self.assertEqual(self.rules.read_bytes(), expected, "Install only reviewed source rules")
+        backup, = self.directory.glob("recovery-*")
+        self.assertEqual((backup / "AGENTS.md").read_bytes(), original, "Preserve untracked instructions exactly")
+        self.assertEqual((backup / "personal.md").read_bytes(), self.private.read_bytes(),
+                         "Preserve private preferences")
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o700, "Keep recovery directory private")
+
+        self.publish("Check browser tests.\n")
+        self.install("--update")
+        self.install("--check")
+        self.assertEqual(self.rules.read_bytes(), b"Check browser tests.\n\nUse local tools.\n",
+                         "A recovered installation must accept subsequent updates")
+
+    def test_recover_invalid_checkpoint_and_missing_rules(self) -> None:
+        """Back up invalid checkpoint bytes even when output is missing and rebuild from sources."""
+        self.state.write_bytes(b"not valid JSON")
+        self.install("--recover", answer="recover\n")
+        self.install("--check")
+        backup, = self.directory.glob("recovery-*")
+        self.assertEqual((backup / "install-state.json").read_bytes(), b"not valid JSON",
+                         "Preserve original malformed checkpoint")
+        self.assertEqual(self.rules.read_text(), "Check regressions.\n", "Restore missing active rules")
+
+    def test_recover_rejects_source_change_during_confirmation(self) -> None:
+        """Reject a change to private preferences after displaying the recovery diff."""
+        self.rules.write_text("Untracked instruction.\n")
+        self.private.write_text("Original preference.\n")
+        script = """
+import install
+import sys
+
+class Approval:
+    def readline(self):
+        install.PRIVATE.write_text("Changed after preview.\\n")
+        return "recover\\n"
+
+sys.stdin = Approval()
+sys.argv = ["install.py", "--recover"]
+install.main()
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", script], cwd=self.checkout,
+                                env=self.environment, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0, "Do not approve different private inputs")
+        self.assertEqual(self.rules.read_text(), "Untracked instruction.\n", "Preserve the active file")
+        self.assertFalse(self.state.exists(), "Do not write a checkpoint for an unapproved recovery")
+        self.assertEqual(list(self.directory.glob("recovery-*")), [], "Do not publish a stale backup")
+
+    def test_noninteractive_git_overrides_askpass_for_existing_schedules(self) -> None:
+        """An older LaunchAgent setting only GIT_TERMINAL_PROMPT cannot run an askpass helper."""
+        script = """
+import install
+import os
+from unittest.mock import patch
+
+os.environ["GIT_TERMINAL_PROMPT"] = "0"
+os.environ["GIT_ASKPASS"] = "/some/gui/helper"
+os.environ["SSH_ASKPASS"] = "/some/ssh/helper"
+with patch.object(install.subprocess, "check_output", return_value=b"") as run:
+    install.git("fetch", "origin", "main")
+    environment = run.call_args.kwargs["env"]
+    assert environment["GIT_ASKPASS"] == "/usr/bin/false"
+    assert environment["SSH_ASKPASS"] == "/usr/bin/false"
+    assert environment["GIT_TERMINAL_PROMPT"] == "0"
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", script], cwd=self.checkout,
+                                env=self.environment, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_update_does_not_replace_current_rules_or_create_recovery_backups(self) -> None:
         """Polling an unchanged upstream must leave the installation and checkpoint untouched."""
         self.install()

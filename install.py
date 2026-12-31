@@ -40,6 +40,9 @@ def main() -> None:
     if options.promote:
         promote(revision, Sources(standards, preferences), previous, options.dry_run)
         return
+    if options.recover:
+        recover(revision, Sources(standards, preferences), previous, options.dry_run)
+        return
     checkpoint = verified_checkpoint(previous, contents)
 
     # A check always uses local inputs and never initializes a missing checkpoint.
@@ -78,10 +81,11 @@ def parse_options() -> argparse.Namespace:
     modes.add_argument("--update", action="count", default=0, help="Advance clean main and install.")
     modes.add_argument("--check", action="count", default=0, help="Check local files without writing or fetching.")
     modes.add_argument("--promote", action="store_true", help="Review active edits and approve source changes.")
-    parser.add_argument("--dry-run", action="store_true", help="Preview promotion without writing or prompting.")
+    modes.add_argument("--recover", action="store_true", help="Review and rebuild installed rules with a private backup.")
+    parser.add_argument("--dry-run", action="store_true", help="Preview promotion or recovery without writing or prompting.")
     options = parser.parse_args()
-    if options.dry_run and not options.promote:
-        parser.error("--dry-run requires --promote")
+    if options.dry_run and not (options.promote or options.recover):
+        parser.error("--dry-run requires --promote or --recover")
     if max(options.update, options.check) > 1:
         parser.error("Specify each option only once.")
     return options
@@ -139,6 +143,70 @@ def promote(revision: str, sources: Sources, files: dict[Path, bytes], dry_run: 
     if sys.stdin.readline().rstrip("\r\n") != "promote":
         sys.exit("Promotion cancelled.")
     apply_promotion(revision, sources, proposed, files, checkout_public)
+
+
+def recover(revision: str, sources: Sources, files: dict[Path, bytes], dry_run: bool) -> None:
+    """Preview and rebuild from committed rules and current private preferences.
+
+    Do not interpret untracked edits as public or private. Require explicit approval
+    before replacing active rules or an invalid checkpoint; keep exact old bytes.
+    """
+    if RULES.parent.resolve().is_relative_to(CHECKOUT):
+        sys.exit("Keep the private rules directory outside the public checkout.")
+    contents = combined_rules(sources.public, sources.private)
+    active = files.get(RULES, b"")
+    print(f"Recovering from committed rules at {revision} and {PRIVATE} (if present).")
+    print("Review locally. Existing instructions omitted below will be retained in a private backup, not installed.")
+    show_changes("Installed AGENTS.md -> recovered AGENTS.md", active, contents)
+    if active == contents:
+        print("The installed rules already match; recovery will rebuild the checkpoint.")
+    if dry_run:
+        return
+
+    # Recovery never guesses which unmatched lines should become private or public instructions.
+    print("To retain unmatched instructions in active rules, cancel and reconcile their source first.")
+    print("Type recover to back up the originals and install the previewed rules:", flush=True)
+    if sys.stdin.readline().rstrip("\r\n") != "recover":
+        sys.exit("Recovery cancelled. No files changed.")
+    apply_recovery(revision, sources, files, contents)
+
+
+def apply_recovery(revision: str, sources: Sources, files: dict[Path, bytes], contents: bytes) -> None:
+    """Back up reviewed inputs, publish the recovered installation and verify its checkpoint.
+
+    Refuse concurrent changes and preserve the existing publication mechanism, including
+    atomic exchange of installed rules and retention of their displaced inode.
+    """
+    RULES.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with installation_lock():
+        clean_checkout()
+        if local_files() != files or commit_id("HEAD") != revision or private_rules() != sources.private:
+            sys.exit("Installation or sources changed during recovery review. Preview again.")
+
+        # Retain exact original metadata, even if malformed, and private preferences.
+        backup = Path(tempfile.mkdtemp(prefix="recovery-", dir=RULES.parent))
+        print(f"Private recovery backup: {backup}", flush=True)
+        originals = dict(files)
+        if sources.private:
+            originals[PRIVATE] = sources.private
+        for path, original in originals.items():
+            saved = backup / path.name
+            saved.touch(mode=0o600, exist_ok=False)
+            saved.write_bytes(original)
+
+        # Recheck after backing up, before the existing atomic publication step.
+        if local_files() != files or commit_id("HEAD") != revision or private_rules() != sources.private:
+            sys.exit("Installation or sources changed during backup. Preserve the backup and retry.")
+        state = installation_state(revision, sources, contents)
+        publish_rules(contents, state, files.get(RULES))
+
+        # Verify the actual installed state against the approved bytes and revision.
+        installed = local_files()
+        expected = fingerprints(revision, sources.public, sources.private, contents)
+        if (installed.get(RULES) != contents or verified_checkpoint(installed, contents) != expected
+                or commit_id("HEAD") != revision or private_rules() != sources.private):
+            sys.exit(f"Recovery verification failed. Preserve {backup} and inspect the current sources.")
+        print(f"Current at {revision}: {RULES}")
 
 
 def installed_sources(raw: bytes, saved: dict[str, str], current: Sources) -> Sources:
@@ -356,13 +424,13 @@ def verified_checkpoint(files: dict[Path, bytes], expected: bytes) -> dict[str, 
     # A legacy installation must match before an update can advance main.
     if STATE not in files:
         if files.get(RULES, expected) != expected:
-            sys.exit(f"Untracked edits in {RULES}. See README.md for recovery.")
+            sys.exit(f"Untracked edits in {RULES}. Preview with --recover --dry-run; run --recover to reconcile with a backup.")
         return {}
 
     # Compare with the last install even when the current sources differ.
     state = checkpoint_fields(files[STATE])
     if RULES not in files:
-        sys.exit(f"{RULES} is missing. See README.md for recovery.")
+        sys.exit(f"{RULES} is missing. Preview with --recover --dry-run; run --recover to restore.")
     actual_hash = sha256(files[RULES]).hexdigest()
     if actual_hash != state["generated_sha256"]:
         sys.exit(f"{RULES} changed since installation. Preview with --promote --dry-run or see README.md for recovery.")
@@ -393,7 +461,7 @@ def checkpoint_fields(raw: bytes) -> dict[str, str]:
         if not all(valid_hashes):
             raise ValueError
     except (ValueError, KeyError, TypeError):
-        sys.exit(f"Invalid checkpoint at {STATE}. See README.md for recovery.")
+        sys.exit(f"Invalid checkpoint at {STATE}. Preview with --recover --dry-run; run --recover to rebuild.")
 
     return state
 
@@ -529,7 +597,12 @@ def git(*arguments: str) -> bytes:
     Args:
         arguments: Git subcommand followed by its options and operands.
     """
-    return subprocess.check_output(["git", *arguments], cwd=CHECKOUT)
+    # Existing background jobs set GIT_TERMINAL_PROMPT=0 even before the plist was fixed.
+    environment = dict(os.environ)
+    if environment.get("GIT_TERMINAL_PROMPT") == "0":
+        environment["GIT_ASKPASS"] = "/usr/bin/false"
+        environment["SSH_ASKPASS"] = "/usr/bin/false"
+    return subprocess.check_output(["git", *arguments], cwd=CHECKOUT, env=environment)
 
 
 if __name__ == "__main__":
