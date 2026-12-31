@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -481,6 +482,27 @@ install.git("-c", "credential.helper=", "-c", f"core.askPass={sys.argv[1]}", "cr
         self.assertIn("current file observed at load callback", self.install("--check"), "Distinguish load evidence")
         self.publish("Updated rules.\n")
         self.assertIn("last load callback observed different file bytes", self.install("--update"), "Detect stale receipt")
+
+    def test_claude_runtime_accepts_custom_python_executable_without_duplicate_hook(self) -> None:
+        """A valid custom-named interpreter must not trigger repeated settings writes."""
+        self.install()
+        claude = self.home / ".claude"
+        claude.mkdir()
+        (claude / "CLAUDE.md").write_text("@../.agents/AGENTS.md\n")
+        interpreter = self.home / "custom-interpreter"
+        interpreter.symlink_to(sys.executable)
+        command = shlex.join([str(interpreter), "-I", str(self.checkout / "install.py"), "--record-claude-load"])
+        settings = claude / "settings.json"
+        config = {"hooks": {"InstructionsLoaded": [{"hooks": [{"type": "command", "command": command}]}]}}
+        settings.write_text(json.dumps(config))
+        original = settings.read_bytes()
+
+        # Neither manual checking nor scheduled updates may add another recorder.
+        for mode in ("--check", "--update", "--update"):
+            output = self.install(mode)
+            self.assertIn("no shared instruction-load event", output, "Recognize the configured recorder")
+            self.assertEqual(settings.read_bytes(), original, "Preserve the registered hook and settings")
+        self.assertFalse(list(claude.glob("agent-standards-*")), "Do not create redundant settings backups")
 
     def test_runtime_hook_registration_contention_does_not_abort_connection_checks(self) -> None:
         """A busy installer lock must not prevent checking other connected providers."""

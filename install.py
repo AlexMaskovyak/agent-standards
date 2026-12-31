@@ -291,8 +291,9 @@ def claude_hook_registered(provider_home: Path, configure_runtime: bool) -> bool
 def claude_managed_hook(entry: object) -> bool:
     """Return whether an unconditional hook entry runs this checkout's recorder.
 
-    Accept a different Python executable so manual and scheduled checks do not
-    duplicate the same hook. Ignore malformed or conditional entries.
+    Accept custom executable names so manual and scheduled checks do not duplicate
+    the same recorder command. This checks configuration, not whether the executable
+    will successfully run the hook. Ignore malformed or conditional entries.
     """
     if not isinstance(entry, dict) or entry.get("matcher"):
         return False
@@ -312,9 +313,10 @@ def claude_managed_hook(entry: object) -> bool:
         if len(arguments) != 4:
             continue
         executable = Path(arguments[0])
-        is_python = re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", executable.name, re.IGNORECASE) is not None
         matches_recorder = arguments[1:] == ["-I", str(CHECKOUT / "install.py"), "--record-claude-load"]
-        if is_python and executable.is_absolute() and executable.is_file() and matches_recorder:
+        # Interpreter names vary (free-threaded Python, wrappers and custom installs).
+        is_executable = executable.is_absolute() and executable.is_file() and os.access(executable, os.X_OK)
+        if is_executable and matches_recorder:
             return True
     return False
 
