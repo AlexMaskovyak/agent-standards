@@ -200,26 +200,41 @@ install.main()
         self.assertFalse(self.state.exists(), "Do not write a checkpoint for an unapproved recovery")
         self.assertEqual(list(self.directory.glob("recovery-*")), [], "Do not publish a stale backup")
 
-    def test_noninteractive_git_overrides_askpass_for_existing_schedules(self) -> None:
-        """An older LaunchAgent setting only GIT_TERMINAL_PROMPT cannot run an askpass helper."""
+    def test_noninteractive_git_does_not_invoke_configured_askpass(self) -> None:
+        """A noninteractive installer must not launch a credential prompt even with askpass configured."""
+        # A fake GUI helper records invocations and returns synthetic credentials; no network is used.
+        marker = self.home / "askpass-invoked"
+        helper = self.home / "fake-askpass"
+        helper.write_text("#!/bin/sh\n" +
+                          'touch "$ASKPASS_MARKER"\n' + "printf 'fake-credential\\n'\n")
+        helper.chmod(0o700)
+        environment = dict(self.environment, GIT_ASKPASS=str(helper), SSH_ASKPASS=str(helper),
+                           ASKPASS_MARKER=str(marker), GIT_TERMINAL_PROMPT="0",
+                           GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         script = """
 import install
-import os
-from unittest.mock import patch
+import sys
 
-os.environ["GIT_TERMINAL_PROMPT"] = "0"
-os.environ["GIT_ASKPASS"] = "/some/gui/helper"
-os.environ["SSH_ASKPASS"] = "/some/ssh/helper"
-with patch.object(install.subprocess, "check_output", return_value=b"") as run:
-    install.git("fetch", "origin", "main")
-    environment = run.call_args.kwargs["env"]
-    assert environment["GIT_ASKPASS"] == "/usr/bin/false"
-    assert environment["SSH_ASKPASS"] == "/usr/bin/false"
-    assert environment["GIT_TERMINAL_PROMPT"] == "0"
+install.git("-c", "credential.helper=", "-c", f"core.askPass={sys.argv[1]}", "credential", "fill")
 """
-        result = subprocess.run([sys.executable, "-B", "-c", script], cwd=self.checkout,
-                                env=self.environment, capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        credential_request = "protocol=https\nhost=example.invalid\n\n"
+
+        # Prove the fixture would invoke a helper without the installer's protection.
+        control = subprocess.run(
+            ["git", "-c", "credential.helper=", "-c", f"core.askPass={helper}", "credential", "fill"],
+            cwd=self.checkout, env=environment, input=credential_request, capture_output=True, text=True,
+        )
+        self.assertEqual(control.returncode, 0, "Configured askpass must work in the control case")
+        self.assertTrue(marker.exists(), "Control command must invoke the fake helper")
+        marker.unlink()
+
+        # Exercise the real installer Git call under the environment used by older scheduled jobs.
+        protected = subprocess.run([sys.executable, "-B", "-c", script, str(helper)], cwd=self.checkout,
+                                   env=environment, input=credential_request, capture_output=True, text=True)
+
+        # Missing credentials must fail without launching a configured helper.
+        self.assertNotEqual(protected.returncode, 0, "Noninteractive missing credentials must fail")
+        self.assertFalse(marker.exists(), "The noninteractive installer must not invoke askpass")
 
     def test_update_does_not_replace_current_rules_or_create_recovery_backups(self) -> None:
         """Polling an unchanged upstream must leave the installation and checkpoint untouched."""

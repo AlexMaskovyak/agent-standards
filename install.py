@@ -639,7 +639,8 @@ def git(*arguments: str) -> bytes:
     """
     # Existing background jobs set GIT_TERMINAL_PROMPT=0 even before the plist was fixed.
     environment = dict(os.environ)
-    if environment.get("GIT_TERMINAL_PROMPT") == "0":
+    is_noninteractive = environment.get("GIT_TERMINAL_PROMPT") == "0"
+    if is_noninteractive:
         environment["GIT_ASKPASS"] = "/usr/bin/false"
         environment["SSH_ASKPASS"] = "/usr/bin/false"
     return subprocess.check_output(["git", *arguments], cwd=CHECKOUT, env=environment)
