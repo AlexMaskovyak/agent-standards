@@ -361,8 +361,9 @@ install.git("-c", "credential.helper=", "-c", f"core.askPass={sys.argv[1]}", "cr
             override.write_text("Unrelated instructions.\n")
             output = self.install("--check", succeeds=False)
             self.assertIn(str(override), output, "Identify the shadowing override")
-            override.write_text("")
-            self.install("--check")
+            for empty_override in ("", " \n\t"):
+                override.write_text(empty_override)
+                self.install("--check")
 
             # A live link at the higher-priority path also consumes the shared rules.
             override.unlink()
@@ -402,7 +403,7 @@ install.git("-c", "credential.helper=", "-c", f"core.askPass={sys.argv[1]}", "cr
             sessions = provider / "sessions" / "2026" / "12" / "31"
             sessions.mkdir(parents=True)
             rollout = sessions / "rollout-test.jsonl"
-            current = self.rules.read_text()
+            current = self.rules.read_text().strip()
             records = [
                 {"type": "response_item", "payload": {"role": "user", "text": current}},
                 {"type": "world_state", "payload": {"full": True, "state": {"agents_md": {"text": "Old rules"}}}},
@@ -422,6 +423,12 @@ install.git("-c", "credential.helper=", "-c", f"core.askPass={sys.argv[1]}", "cr
         output = self.install("--check")
         self.assertIn("Assistant runtime: Codex: current", output, "Match complete global rules before project rules")
         self.assertIn("Assistant runtime: T3 Codex: current", output, "Match T3 runtime state")
+        # An unlabeled suffix could be stale global guidance; do not attest it.
+        with rollout.open("a") as stream:
+            stream.write(json.dumps({"type": "world_state", "payload": {"full": False,
+                "state": {"agents_md": {"text": current + "\n\nOld extra instructions"}}}}) + "\n")
+        self.assertIn("Assistant runtime: T3 Codex: stale or incomplete", self.install("--check"),
+                      "Do not accept a stale longer global rules file")
         self.publish("Updated rules.\n")
         output = self.install("--update")
         self.assertIn("Assistant runtime: Codex: stale or incomplete", output, "Prior state is stale after publication")
@@ -461,6 +468,8 @@ install.git("-c", "credential.helper=", "-c", f"core.askPass={sys.argv[1]}", "cr
         receipt = self.directory / "claude-instruction-load.json"
         unrelated = self.home / "unrelated.md"
         unrelated.write_text("Other instructions")
+        subprocess.run(command, shell=True, env=self.environment, input="{invalid", text=True, check=True)
+        self.assertFalse(receipt.exists(), "Ignore malformed hook input without creating evidence")
         for path in (unrelated, self.rules):
             event = {"hook_event_name": "InstructionsLoaded", "file_path": str(path), "session_id": "synthetic"}
             subprocess.run(command, shell=True, env=self.environment, input=json.dumps(event), text=True, check=True)

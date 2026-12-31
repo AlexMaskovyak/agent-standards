@@ -80,8 +80,9 @@ The same checks report runtime evidence independently of the file links.
 
 - Codex and T3 Codex: inspect the newest modified local session rollout in
   each documented home. Codex 0.180.0 persists model-visible instruction
-  state in `world_state` records. Compare the entire global instructions at
-  the start of that state, allowing additional project instructions. Old or
+  state in `world_state` records. Compare the entire global instructions after
+  Codex trims surrounding whitespace, allowing its explicit project-doc separator.
+  Unlabeled extra instructions are not treated as an exact match. Old or
   incomplete rules are reported separately. Sessions over 32 MiB or without
   the supported state format are not attested. No transcript contents are
   printed or saved by this check.

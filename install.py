@@ -182,8 +182,9 @@ def codex_runtime_status(provider_home: Path, expected_contents: bytes) -> str:
         return "pending (no supported instruction state in latest session)"
 
     # Codex places global instructions before thread/project instructions.
-    expected = expected_contents.decode("utf-8")
-    valid_prefix = instructions == expected or instructions.startswith(expected + "\n\n")
+    expected = expected_contents.decode("utf-8").strip()
+    project_separator = "\n\n--- project-doc ---\n\n"
+    valid_prefix = instructions == expected or instructions.startswith(expected + project_separator)
     if valid_prefix:
         return "current (latest recorded session instruction state)"
     return "stale or incomplete (latest recorded session; start a new session or check its context)"
@@ -308,7 +309,12 @@ def claude_managed_hook(entry: object) -> bool:
             arguments = shlex.split(command)
         except ValueError:
             continue
-        if arguments[1:] == ["-I", str(CHECKOUT / "install.py"), "--record-claude-load"]:
+        if len(arguments) != 4:
+            continue
+        executable = Path(arguments[0])
+        is_python = re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", executable.name, re.IGNORECASE) is not None
+        matches_recorder = arguments[1:] == ["-I", str(CHECKOUT / "install.py"), "--record-claude-load"]
+        if is_python and executable.is_absolute() and executable.is_file() and matches_recorder:
             return True
     return False
 
@@ -348,7 +354,10 @@ def record_claude_load() -> None:
     The receipt contains only a content hash and UTC callback time; publish it
     atomically with owner-only permissions. No Git or model command is run.
     """
-    event = json.load(sys.stdin)
+    try:
+        event = json.load(sys.stdin)
+    except (ValueError, UnicodeError):
+        return
     if not isinstance(event, dict) or event.get("hook_event_name") != "InstructionsLoaded":
         return
     file_path = event.get("file_path")
@@ -419,7 +428,13 @@ def effective_codex_connection(connection: AgentConnection) -> AgentConnection:
     # An invalid override is not grounds for claiming the lower-priority file is loaded.
     override_present = override.exists() or override.is_symlink()
     if override_present:
-        if not override.is_file() or override.stat().st_size:
+        if not override.is_file():
+            return AgentConnection(connection.name, override)
+        try:
+            has_override = bool(override.read_text(encoding="utf-8", errors="replace").strip())
+        except OSError:
+            has_override = True
+        if has_override:
             return AgentConnection(connection.name, override)
     return connection
 
