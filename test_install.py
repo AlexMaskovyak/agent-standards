@@ -169,6 +169,44 @@ class InstallationTests(unittest.TestCase):
                          "Preserve original malformed checkpoint")
         self.assertEqual(self.rules.read_text(), "Check regressions.\n", "Restore missing active rules")
 
+    def test_recover_matching_crlf_preferences_rebuilds_checkpoint(self) -> None:
+        """A matching legacy installation with CRLF preferences needs no unsafe diff."""
+        # Normal installation permits private CRLF bytes; simulate a missing checkpoint.
+        preferences = b"Use local tools.\r\n"
+        expected = b"Check regressions.\n\n" + preferences
+        self.private.write_bytes(preferences)
+        self.rules.write_bytes(expected)
+
+        # Rebuild the checkpoint without changing the accepted rule bytes.
+        self.install("--recover", answer="recover\n")
+        self.install("--check")
+
+        # Preserve both current and backed up preferences verbatim.
+        self.assertEqual(self.rules.read_bytes(), expected, "Do not normalize matching CRLF bytes")
+        backup, = self.directory.glob("recovery-*")
+        self.assertEqual((backup / "AGENTS.md").read_bytes(), expected, "Preserve original matching rules")
+
+    def test_recover_escapes_invalid_and_control_bytes_in_preview(self) -> None:
+        """Arbitrary legacy bytes must be recoverable without emitting unsafe terminal controls."""
+        # Simulate untracked CRLF, invalid UTF-8 and escape sequences in the original.
+        original = b"Old instructions\r\nInvalid: \xff\nControl: \x1b[2J\n"
+        self.rules.write_bytes(original)
+
+        # The preview must be safe and read-only even when normal promotion cannot display it.
+        preview = self.install("--recover", "--dry-run")
+        self.assertIn("escaped byte lines", preview, "Identify the escaped preview format")
+        self.assertIn(r"\xff", preview, "Represent invalid UTF-8 without losing its byte value")
+        self.assertIn(r"\r\n", preview, "Represent CRLF rather than normalizing it")
+        self.assertNotIn("\x1b", preview, "Never print the raw terminal escape sequence")
+        self.assertEqual(self.rules.read_bytes(), original, "A preview must not modify original bytes")
+
+        # Explicit approval restores public rules but retains every original byte privately.
+        self.install("--recover", answer="recover\n")
+        self.install("--check")
+        backup, = self.directory.glob("recovery-*")
+        self.assertEqual((backup / "AGENTS.md").read_bytes(), original, "Preserve undecodable original bytes")
+        self.assertEqual(self.rules.read_text(), "Check regressions.\n", "Install the reviewed source")
+
     def test_recover_rejects_source_change_during_confirmation(self) -> None:
         """Reject a change to private preferences after displaying the recovery diff."""
         # Simulate the user receiving a preview followed by an external source edit.

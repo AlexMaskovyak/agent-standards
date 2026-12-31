@@ -204,7 +204,9 @@ is active, wait for it to finish. From the clean checkout run:
 python3 install.py --recover --dry-run
 ```
 
-This read-only preview shows the exact proposed active rules changes. Keep the
+This read-only preview shows the exact proposed active rules changes. If the old
+file contains CRLF line endings, invalid UTF-8 or terminal controls, the preview
+uses escaped byte lines instead of printing those bytes directly. Keep the
 output private. If you want to retain instructions that would be removed,
 reconcile them in `~/.agents/personal.md` or, for intended shared changes, use the
 normal Git review workflow. Use `--promote` first if your checkpoint is valid

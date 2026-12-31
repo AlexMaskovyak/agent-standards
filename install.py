@@ -162,9 +162,10 @@ def recover(revision: str, sources: Sources, files: dict[Path, bytes], dry_run: 
     active = files.get(RULES, b"")
     print(f"Recovering from committed rules at {revision} and {PRIVATE} (if present).")
     print("Review locally. Existing instructions omitted below will be retained in a private backup, not installed.")
-    show_changes("Installed AGENTS.md -> recovered AGENTS.md", active, contents)
     if active == contents:
         print("The installed rules already match; recovery will rebuild the checkpoint.")
+    else:
+        show_recovery_changes(active, contents)
     if dry_run:
         return
 
@@ -297,22 +298,67 @@ def split_edits(active: bytes, original: Sources) -> Sources:
 
 
 def show_changes(label: str, before: bytes, after: bytes) -> None:
-    """Print a local unified diff of the named UTF-8 source, including missing final newlines."""
+    """Print a local unified diff of two printable UTF-8 sources under the given label.
+
+    before and after must use LF line endings, with no terminal controls except tabs.
+    Reject other input before displaying a promotion preview.
+    """
     # Preserve line endings so a final newline edit is visible.
     old = preview_lines(before)
     new = preview_lines(after)
-    for line in unified_diff(old, new, fromfile=label, tofile=label):
+    print_changes(label, old, new)
+
+
+def show_recovery_changes(before: bytes, after: bytes) -> None:
+    """Show active and replacement rules; escape byte lines if either cannot safely be displayed.
+
+    Unlike promotion, recovery must be able to back up arbitrary untracked bytes.
+    The escaped form distinguishes literal backslashes from byte escapes and includes line endings.
+    """
+    # Surrogate escapes let us identify invalid UTF-8 without losing the original bytes.
+    old_text = before.decode("utf-8", errors="surrogateescape")
+    new_text = after.decode("utf-8", errors="surrogateescape")
+    old_text_is_printable = is_printable_preview_text(old_text)
+    new_text_is_printable = is_printable_preview_text(new_text)
+    label = "Installed AGENTS.md -> recovered AGENTS.md"
+    if old_text_is_printable and new_text_is_printable:
+        show_changes(label, before, after)
+        return
+
+    # Byte representations never emit terminal controls or silently normalize CRLF.
+    print("Recovery preview uses escaped byte lines because some input is not printable UTF-8 with LF endings.")
+    old_lines = escaped_preview_lines(before)
+    new_lines = escaped_preview_lines(after)
+    print_changes(label, old_lines, new_lines)
+
+
+def escaped_preview_lines(content: bytes) -> list[str]:
+    """Return terminal-safe representations of original byte lines, including their endings."""
+    # Each displayed line ends in a real LF; repr preserves the original bytes as escapes.
+    return [repr(line) + "\n" for line in content.splitlines(keepends=True)]
+
+
+def print_changes(label: str, before: list[str], after: list[str]) -> None:
+    """Print the unified diff for prepared line lists with a shared display label."""
+    # Distinguish a missing final line ending from a normal diff line.
+    for line in unified_diff(before, after, fromfile=label, tofile=label):
         print(line, end="" if line.endswith("\n") else "\n\\ No newline at end of file\n")
 
 
 def preview_lines(content: bytes) -> list[str]:
-    """Return UTF-8 lines with endings intact. Reject controls that could conceal proposed edits."""
-    # Allow ordinary Markdown whitespace but prevent terminal escape sequences and rewrites.
+    """Return printable UTF-8 lines with endings intact. Reject undecodable or unsafe content."""
+    # Promotion must not accept control characters that could conceal proposed public edits.
     text = content.decode()
-    unsafe = (not char.isprintable() for char in text if char not in "\n\t")
-    if any(unsafe):
+    if not is_printable_preview_text(text):
         sys.exit("Preview requires printable UTF-8 with LF line endings. Review the files manually.")
     return text.splitlines(keepends=True)
+
+
+def is_printable_preview_text(content: str) -> bool:
+    """Return whether text consists of printable characters, LF line endings and tabs."""
+    # Treat other whitespace, controls and undecodable surrogate escapes as unsafe.
+    unsafe_characters = (char for char in content if char not in "\n\t" and not char.isprintable())
+    return not any(unsafe_characters)
 
 
 def apply_promotion(
