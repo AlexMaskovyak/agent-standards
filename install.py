@@ -32,8 +32,7 @@ MAX_ROLLOUT_BYTES = 32 * 1024 * 1024
 
 
 def main() -> None:
-    """Check local rules or install a clean revision. Stop before updating if edits could be lost."""
-    # Compare the installed file with the previous output before changing the checkout.
+    """Manage rules and skills independently without replacing untracked local rules."""
     options = parse_options()
     if options.record_claude_load:
         record_claude_load()
@@ -43,18 +42,36 @@ def main() -> None:
     installs_or_checks = not options.promote and not options.dry_run
     if installs_or_checks:
         require_main_branch()
-    preferences = private_rules()
-    revision = commit_id("HEAD")
-    standards = public_rules(revision)
-    contents = combined_rules(standards, preferences)
-    previous = local_files()
-    if options.promote:
-        promote(revision, Sources(standards, preferences), previous, options.dry_run)
+
+    # Skill-only operations never read or write the private rules or their checkpoint.
+    if options.update_skills or options.check_skills:
+        if options.update_skills:
+            refresh_public_source()
+        sync_configured_skills(apply=bool(options.update_skills))
         return
-    if options.recover:
-        recover(revision, Sources(standards, preferences), previous, options.dry_run)
-        return
-    checkpoint = verified_checkpoint(previous, contents)
+
+    # Compare the local rules with the previous output before replacing them.
+    try:
+        preferences = private_rules()
+        revision = commit_id("HEAD")
+        standards = public_rules(revision)
+        contents = combined_rules(standards, preferences)
+        previous = local_files()
+        if options.promote:
+            promote(revision, Sources(standards, preferences), previous, options.dry_run)
+            return
+        if options.recover:
+            recover(revision, Sources(standards, preferences), previous, options.dry_run)
+            return
+        checkpoint = verified_checkpoint(previous, contents)
+    except SystemExit as error:
+        if options.update:
+            # The Git source can advance safely even when the installed rules cannot.
+            print(f"Rules update blocked: {error}", file=sys.stderr)
+            refresh_public_source()
+            sync_configured_skills(apply=True)
+            sys.exit(1)
+        raise
 
     # A check always uses local inputs and never initializes a missing checkpoint.
     if options.check:
@@ -68,28 +85,37 @@ def main() -> None:
         sync_configured_skills(apply=False)
         return
 
-    # Refresh the public source only after validating the old installation.
+    # Refresh the public source only after checking whether installed rules can be replaced.
     if options.update:
-        verify_public_skill_source()
-        update_main()
+        refresh_public_source()
         revision = commit_id("HEAD")
         standards = public_rules(revision)
         contents = combined_rules(standards, preferences)
 
-    # Periodic updates must not replace an already-current installation.
-    if options.update and checkpoint == fingerprints(revision, standards, preferences, contents):
-        print(f"Current at {revision}: {RULES}")
-        verify_agent_connections(Path.home(), RULES, contents, configure_runtime=True)
-        sync_configured_skills(apply=True)
-        return
-
-    # Bind the checkpoint to exactly the bytes being installed.
-    state = installation_state(revision, Sources(standards, preferences), contents)
-    install_rules(contents, state, previous)
-    print(f"Installed {revision} at {RULES}")
-    if options.update:
-        verify_agent_connections(Path.home(), RULES, contents, configure_runtime=True)
+    # Do not skip skills when an individual rule write or assistant connection fails.
+    try:
+        unchanged_rules = options.update and checkpoint == fingerprints(revision, standards, preferences, contents)
+        if unchanged_rules:
+            print(f"Current at {revision}: {RULES}")
+        else:
+            state = installation_state(revision, Sources(standards, preferences), contents)
+            install_rules(contents, state, previous)
+            print(f"Installed {revision} at {RULES}")
+        if options.update:
+            verify_agent_connections(Path.home(), RULES, contents, configure_runtime=True)
+    except SystemExit as error:
+        if options.update:
+            print(f"Rules update blocked: {error}", file=sys.stderr)
+            sync_configured_skills(apply=True)
+            sys.exit(1)
+        raise
     sync_configured_skills(apply=True)
+
+
+def refresh_public_source() -> None:
+    """Fast-forward the canonical checkout without importing hidden or private skill files."""
+    verify_public_skill_source()
+    update_main()
 
 
 def verify_public_skill_source() -> None:
@@ -114,8 +140,11 @@ def sync_configured_skills(apply: bool) -> None:
     if not source.exists() and not config.exists() and not config.is_symlink():
         return
     binary = shutil.which("skillshare")
-    if not binary or not config.is_file():
-        sys.exit("Configure Skillshare once using README.md before installing or checking shared skills.")
+    if not binary:
+        install_hint = "Run brew install skillshare on macOS." if sys.platform == "darwin" else "Install Skillshare using its official installation guide."
+        sys.exit(f"Skillshare is not on PATH. {install_hint} Then configure the canonical source once using README.md.")
+    if not config.is_file():
+        sys.exit(f"Skillshare is not configured at {config}. Configure the canonical source once using README.md.")
 
     verify_public_skill_source()
 
@@ -658,6 +687,8 @@ def parse_options() -> argparse.Namespace:
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--update", action="count", default=0, help="Advance clean main and install.")
     modes.add_argument("--check", action="count", default=0, help="Check installed rules, managed skills and detected assistant connections without writing or fetching.")
+    modes.add_argument("--update-skills", action="count", default=0, help="Advance clean main and sync Skillshare targets without reading or changing installed rules.")
+    modes.add_argument("--check-skills", action="count", default=0, help="Check Skillshare targets without reading installed rules, writing or fetching.")
     modes.add_argument("--promote", action="store_true", help="Review active edits and approve source changes.")
     modes.add_argument("--recover", action="store_true", help="Review and rebuild installed rules with a private backup.")
     modes.add_argument("--record-claude-load", action="store_true", help=argparse.SUPPRESS)
@@ -666,7 +697,7 @@ def parse_options() -> argparse.Namespace:
     supports_preview = options.promote or options.recover
     if options.dry_run and not supports_preview:
         parser.error("--dry-run requires --promote or --recover")
-    if max(options.update, options.check) > 1:
+    if max(options.update, options.check, options.update_skills, options.check_skills) > 1:
         parser.error("Specify each option only once.")
     return options
 

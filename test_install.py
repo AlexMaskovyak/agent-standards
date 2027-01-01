@@ -185,6 +185,54 @@ class InstallationTests(unittest.TestCase):
                 self.install("--update", succeeds=False)
                 self.git("-C", str(self.checkout), "update-index", f"--no-{flag}", tracked)
 
+    def test_skillshare_updates_continue_when_rules_have_untracked_edits(self) -> None:
+        """Sync new skills with either update mode while preserving untracked local instructions."""
+        self.publish_skill("existing-helper", "Original skill.\n")
+        shared = self.directory / "skills"
+        self.configure_skillshare(("universal", shared))
+        self.rules.write_text("Untracked local instructions.\n")
+        self.private.write_text("Private instructions.\n")
+
+        # Explicit skill-only update does not require a rules checkpoint.
+        first = self.publish_skill("first-helper", "First skill.\n")
+        self.install("--update-skills")
+        self.install("--check-skills")
+        self.assertEqual((shared / first.name / "SKILL.md").read_text(), "First skill.\n",
+                         "Install newly committed skills without replacing local rules")
+
+        # Automatic update reports the blocked rules but still distributes another new skill.
+        second = self.publish_skill("second-helper", "Second skill.\n")
+        output = self.install("--update", succeeds=False)
+        self.assertIn("Skillshare verified configured skill targets.", output,
+                      "Report the independent successful skill update")
+        self.assertEqual((shared / second.name / "SKILL.md").read_text(), "Second skill.\n",
+                         "A blocked rules installation must not prevent automatic skill updates")
+        self.assertEqual(self.rules.read_text(), "Untracked local instructions.\n",
+                         "Preserve the untracked local instructions")
+        self.assertEqual(self.private.read_text(), "Private instructions.\n",
+                         "Preserve private preferences")
+        self.assertFalse(self.state.exists(), "Never invent a rules checkpoint for a skills-only update")
+
+    def test_skillshare_updates_continue_when_rules_connection_is_broken(self) -> None:
+        """A failed assistant rules connection must not block native skill synchronization."""
+        self.publish_skill("existing-helper", "Original skill.\n")
+        shared = self.directory / "skills"
+        self.configure_skillshare(("universal", shared))
+        self.install()
+        original = self.state.read_bytes()
+        # The active rules file is intact, but Codex has an unrelated instruction file.
+        codex = self.home / ".codex"
+        codex.mkdir()
+        (codex / "AGENTS.md").write_text("Local Codex instructions.\n")
+        skill = self.publish_skill("new-helper", "New skill.\n")
+        self.install("--update", succeeds=False)
+        self.assertEqual((shared / skill.name / "SKILL.md").read_text(), "New skill.\n",
+                         "Distribute skills despite a broken rules connection")
+        self.assertEqual((codex / "AGENTS.md").read_text(), "Local Codex instructions.\n",
+                         "Do not replace the assistant instructions")
+        self.assertNotEqual(self.state.read_bytes(), original,
+                            "Rules were safely updated to the new source revision")
+
     def test_skillshare_native_collection_and_edit_are_explicit_public_changes(self) -> None:
         """Native collect and symlink editing remain user actions, not automatic publication paths."""
         source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
@@ -844,17 +892,21 @@ install.git("-c", "credential.helper=", "-c", f"core.askPass={sys.argv[1]}", "cr
         self.assertEqual(set(self.directory.glob("install-*")), backups, "Do not create recovery backups")
         self.install("--check")
 
-    def test_direct_edit_blocks_update_before_fetch_and_allows_recovery(self) -> None:
+    def test_direct_edit_blocks_rules_update_but_allows_source_refresh(self) -> None:
         """Preserve a direct edit and permit a later update after restoring the old rules."""
         self.install()
         self.publish("Check browser tests.\n")
         self.rules.write_text("Keep my edits.\n")
 
-        # A fresh clone has no FETCH_HEAD until its first fetch.
+        # A check never fetches; a scheduled update can fetch independent skill changes.
+        original_state = self.state.read_bytes()
         self.install("--check", succeeds=False)
+        self.assertFalse((self.checkout / ".git/FETCH_HEAD").exists(), "Checks must never fetch")
         self.install("--update", succeeds=False)
-        self.assertFalse((self.checkout / ".git/FETCH_HEAD").exists(), "Refuse before fetching")
+        self.assertEqual((self.checkout / "AGENTS.md").read_text(), "Check browser tests.\n",
+                         "Refresh the public source without replacing edited installed rules")
         self.assertEqual(self.rules.read_text(), "Keep my edits.\n", "Update must preserve edits")
+        self.assertEqual(self.state.read_bytes(), original_state, "Do not advance the rules checkpoint")
 
         # Restore the previous output and verify a legitimate upstream change.
         self.rules.write_text("Check regressions.\n")
