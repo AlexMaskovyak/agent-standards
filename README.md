@@ -16,7 +16,9 @@ Run these commands from the checkout root. Preview local edits before installing
 | `python3 install.py` | Install committed rules and private preferences; run native Skillshare sync. |
 | `python3 install.py --recover --dry-run` | Preview recovery without writing, fetching or prompting. |
 | `python3 install.py --recover` | Back up and rebuild a damaged or untracked installation after explicit approval. |
-| `python3 install.py --update` | Fetch and install upstream rules and skills. Read [One-time upgrade](#one-time-upgrade) first. |
+| `python3 install.py --update` | Fetch and install upstream rules and skills; report any blocked rules separately. Read [One-time upgrade](#one-time-upgrade) first. |
+| `python3 install.py --update-skills` | Fetch upstream and sync configured Skillshare targets without reading or editing installed rules. |
+| `python3 install.py --check-skills` | Check configured skill targets without reading installed rules, writing or fetching. |
 
 ## Install on macOS or Linux
 
@@ -82,10 +84,18 @@ installation is required.
 
 ### Configure Skillshare once
 
-Install Skillshare (`brew install skillshare` on macOS). On Linux install it
-from its official installation guide and install Bubblewrap using your package
-manager. From the canonical checkout, initialize the global source and the
-three native targets used by Codex, Claude and Antigravity:
+Skillshare must be installed and configured once on each machine. On macOS,
+install the native CLI before running any sync or agent-standards installer:
+
+```sh
+brew install skillshare
+skillshare --version
+```
+
+On Linux, follow the [official installation guide](https://skillshare.runkids.cc/docs/getting-started/installation/)
+and install Bubblewrap using your package manager. From the canonical checkout,
+initialize the global source and the three native targets used by Codex, Claude
+and Antigravity:
 
 ```sh
 cd "$HOME/.agents/agent-standards"
@@ -109,10 +119,11 @@ can override it. A shell-only override does not reach launchd.
 | `antigravity` | `~/.gemini/config/skills/` |
 
 T3 Codex reads the universal directory when it runs under the same user home
-as Codex. A separate `CODEX_HOME` such as `~/.t3/codex-shared` does not require
-a second copy or target. If T3 runs under a different user home, register the
-actual skills directory once with Skillshare instead. After an automatic update,
-check the three shared skills are readable:
+as Codex. A separate `CODEX_HOME` such as `~/.t3/codex-shared` normally does
+not require a second target. If you previously installed skills directly into
+that provider home, remove the duplicate copies safely or register the direct
+directory as a managed target. Do not leave unmanaged copies that can become
+stale. After an automatic update, check the three shared skills are readable:
 
 ```sh
 for skill in inference-efficient-engineering persistent-objective-execution frontend-regression-testing; do
@@ -123,6 +134,28 @@ done
 Open a new T3 Codex thread and type `$persistent-objective-execution` to check
 the provider's skill picker. File verification does not prove that a running
 thread has refreshed its inventory.
+
+#### Reconcile a manual T3 installation
+
+If you copied the three engineering skills into
+`~/.t3/codex-shared/skills` while troubleshooting, first run the skill-only
+update below. Verify the universal target and test a new T3 thread. For any
+manual copy, compare it against the corresponding canonical directory
+(`diff -qr`); keep a private backup outside all skill directories before
+moving it out of the provider home. Do not remove a differing copy until you
+have preserved and reconciled its edits.
+
+If the active provider really needs its own skill directory, register it once
+with native Skillshare after backing up the unmanaged copies:
+
+```sh
+mkdir -p "$HOME/.t3/codex-shared/skills"
+skillshare target add t3-codex "$HOME/.t3/codex-shared/skills" -g
+python3 "$HOME/.agents/agent-standards/install.py" --update-skills
+```
+
+Do not register a duplicate path if it is already configured. This command
+does not replace the existing T3 Codex or AGENTS.md configuration.
 
 Use `skillshare init --discover -g` to add newly installed supported tools.
 For each isolated T3 Antigravity profile, register its `config/skills`
@@ -179,9 +212,22 @@ installation checkout to clean main and let the existing updater distribute it.
 
 The existing 15-minute macOS updater fetches and fast-forwards reviewed main,
 installs public plus private rules, and invokes native `skillshare sync -g` on
-all configured skill targets. It does not maintain a second target list or sync
-engine, collect local files, force conflicts or publish changes automatically.
-To update and verify immediately:
+all configured skill targets. If the rules file has local edits, a damaged
+checkpoint or a broken assistant connection, the updater still attempts to
+sync skills. It reports the rules failure and returns a nonzero exit code even
+when skill sync succeeds. The updater does not maintain a second target list
+or sync engine, collect local files, force conflicts or publish changes
+automatically.
+
+To update skills without reading or changing your installed rules, including
+when rule recovery is pending:
+
+```sh
+python3 "$HOME/.agents/agent-standards/install.py" --update-skills
+python3 "$HOME/.agents/agent-standards/install.py" --check-skills
+```
+
+To update and verify both rules and skills:
 
 ```sh
 python3 "$HOME/.agents/agent-standards/install.py" --update
@@ -339,7 +385,7 @@ python3 "$HOME/.agents/agent-standards/install.py" --update
 
 A successful install prints the commit and destination. Start a fresh session and allow the next scheduled check to report runtime evidence.
 
-For checkout errors, inspect `git -C "$HOME/.agents/agent-standards" status -sb` and preserve local work before retrying. The installer checks for direct edits before fetching. A successful update can advance the checkout even if a later file write fails.
+For checkout errors, inspect `git -C "$HOME/.agents/agent-standards" status -sb` and preserve local work before retrying. Direct edits to installed rules block replacing those rules, not refreshing the canonical checkout or syncing skills. The rules checkpoint stays unchanged until the rules are safely installed. A dirty checkout or Git failure still blocks both operations.
 
 ## Automatic updates on macOS
 
@@ -358,8 +404,10 @@ checkpoint-aware installer with `--update`. Linked assistants reference the upda
 sources are unchanged, the updater does not replace the instructions or create
 recovery backups. No model inference is involved.
 
-The job stops safely on local edits, a dirty checkout, or a Git failure and tries
-again on its next scheduled run. Check the log and launchd status locally:
+The job preserves edits to installed rules and attempts skill sync independently.
+A dirty checkout or Git failure blocks both operations. The job retries on its
+next scheduled run; a partial update is reported as a failure, not as a fully
+current installation. Check the log and launchd status locally:
 
 ```sh
 python3 "$HOME/.agents/agent-standards/auto_update.py" --status
