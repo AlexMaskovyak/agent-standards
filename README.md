@@ -67,6 +67,19 @@ targets, collection and conflicts. The canonical public source is [skills/](skil
 in this repository. Private instructions stay in `~/.agents/personal.md`,
 outside Git; do not collect them into the public skill source.
 
+The shared engineering skills are:
+
+- [Inference-efficient engineering](skills/inference-efficient-engineering/SKILL.md):
+  use deterministic tools and economical model delegation.
+- [Persistent objective execution](skills/persistent-objective-execution/SKILL.md):
+  run and resume bounded objectives, including the bundled task ledger.
+- [Frontend regression testing](skills/frontend-regression-testing/SKILL.md):
+  preserve browser behavior and visual baselines.
+
+Adding or updating a skill in the canonical source is enough. The scheduled
+updater distributes committed changes through Skillshare; no per-skill local
+installation is required.
+
 ### Configure Skillshare once
 
 Install Skillshare (`brew install skillshare` on macOS). On Linux install it
@@ -94,6 +107,22 @@ can override it. A shell-only override does not reach launchd.
 | `universal` (Codex and T3 Codex) | `~/.agents/skills/` |
 | `claude` (including T3 Claude with the same home) | `~/.claude/skills/` |
 | `antigravity` | `~/.gemini/config/skills/` |
+
+T3 Codex reads the universal directory when it runs under the same user home
+as Codex. A separate `CODEX_HOME` such as `~/.t3/codex-shared` does not require
+a second copy or target. If T3 runs under a different user home, register the
+actual skills directory once with Skillshare instead. After an automatic update,
+check the three shared skills are readable:
+
+```sh
+for skill in inference-efficient-engineering persistent-objective-execution frontend-regression-testing; do
+  test -r "$HOME/.agents/skills/$skill/SKILL.md" || exit 1
+done
+```
+
+Open a new T3 Codex thread and type `$persistent-objective-execution` to check
+the provider's skill picker. File verification does not prove that a running
+thread has refreshed its inventory.
 
 Use `skillshare init --discover -g` to add newly installed supported tools.
 For each isolated T3 Antigravity profile, register its `config/skills`
