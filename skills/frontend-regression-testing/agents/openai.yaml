@@ -1,0 +1,14 @@
+interface:
+  display_name: Frontend Regression Testing
+  short_description: Build durable browser and visual regression tests
+  default_prompt: Use $frontend-regression-testing to verify this frontend change
+    and commit reproducible regression coverage.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

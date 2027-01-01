@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install committed agent rules and optional private instructions for the current user."""
+"""Install committed agent rules, optional private instructions and managed skills for the current user."""
 
 import argparse
 from base64 import b64decode, b64encode
@@ -17,6 +17,7 @@ from hashlib import sha256
 import json
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,10 @@ def main() -> None:
         record_claude_load()
         return
     clean_checkout()
+    # Promotion can prepare a public commit on a feature branch; read-only previews do not publish.
+    installs_or_checks = not options.promote and not options.dry_run
+    if installs_or_checks:
+        require_main_branch()
     preferences = private_rules()
     revision = commit_id("HEAD")
     standards = public_rules(revision)
@@ -59,11 +64,13 @@ def main() -> None:
         if checkpoint != expected:
             sys.exit("Local sources changed. Run install.py to install them.")
         print(f"Current at {revision}: {RULES}")
-        verify_agent_connections(Path.home(), RULES, contents, configure_runtime=bool(options.update))
+        verify_agent_connections(Path.home(), RULES, contents, configure_runtime=False)
+        sync_configured_skills(apply=False)
         return
 
     # Refresh the public source only after validating the old installation.
     if options.update:
+        verify_public_skill_source()
         update_main()
         revision = commit_id("HEAD")
         standards = public_rules(revision)
@@ -72,7 +79,8 @@ def main() -> None:
     # Periodic updates must not replace an already-current installation.
     if options.update and checkpoint == fingerprints(revision, standards, preferences, contents):
         print(f"Current at {revision}: {RULES}")
-        verify_agent_connections(Path.home(), RULES, contents, configure_runtime=bool(options.update))
+        verify_agent_connections(Path.home(), RULES, contents, configure_runtime=True)
+        sync_configured_skills(apply=True)
         return
 
     # Bind the checkpoint to exactly the bytes being installed.
@@ -80,7 +88,129 @@ def main() -> None:
     install_rules(contents, state, previous)
     print(f"Installed {revision} at {RULES}")
     if options.update:
-        verify_agent_connections(Path.home(), RULES, contents, configure_runtime=bool(options.update))
+        verify_agent_connections(Path.home(), RULES, contents, configure_runtime=True)
+    sync_configured_skills(apply=True)
+
+
+def verify_public_skill_source() -> None:
+    """Reject Git-hidden files or edits that could cross the public skill boundary."""
+    # Use Git's own file listing, rather than a separate skill inventory or byte manifest.
+    if git("ls-files", "--others", "--ignored", "--exclude-standard", "--", "skills"):
+        sys.exit("Keep ignored private or generated files outside the shared skills directory.")
+    hidden_entries = git("ls-files", "-v", "-z", "--", "skills").split(b"\0")
+    if any(entry[:1].islower() or entry.startswith(b"S ") for entry in hidden_entries):
+        sys.exit("Remove Git assume-unchanged or skip-worktree flags from shared skills before syncing.")
+
+
+def sync_configured_skills(apply: bool) -> None:
+    """Sync or check the user's native Skillshare targets against the canonical Git source.
+
+    apply permits native synchronization only. Skillshare owns its target
+    configuration; never initialize, collect, register, retire or force targets here.
+    """
+    source = CHECKOUT / "skills"
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    config = CHECKOUT / Path(os.environ.get("SKILLSHARE_CONFIG") or config_home / "skillshare" / "config.yaml")
+    if not source.exists() and not config.exists() and not config.is_symlink():
+        return
+    binary = shutil.which("skillshare")
+    if not binary or not config.is_file():
+        sys.exit("Configure Skillshare once using README.md before installing or checking shared skills.")
+
+    verify_public_skill_source()
+
+    # Read native configuration without triggering its legacy migrations. Do not sync another source.
+    try:
+        query = protected_skillshare_command(binary, read_only=True)
+        status = json.loads(skillshare(query, "status", "--json"))
+        if (CHECKOUT / Path(status["source"]["path"])).resolve() != source:
+            sys.exit(f"Skillshare must use {source} as its source. See README.md.")
+        if json.loads(skillshare(query, "project", "list", "--json"))["projects"]:
+            sys.exit("Remove registered projects from this global Skillshare configuration before automatic sync.")
+        targets = [target for target in status["targets"] if target["skills_enabled"]]
+        if not targets:
+            sys.exit("Register Skillshare targets once using README.md.")
+
+        # Native configuration is authoritative. Refuse missing destinations rather than recreating them.
+        home = Path.home().resolve()
+        for target in targets:
+            path = (CHECKOUT / Path(target["path"])).resolve()
+            outside_checkout = not path.is_relative_to(CHECKOUT) and not CHECKOUT.is_relative_to(path)
+            safe_directory = path.is_dir() and path != home and path.is_relative_to(home) and outside_checkout
+            if not safe_directory or target["mode"] not in ("merge", "copy"):
+                sys.exit(f"Review Skillshare target {target['name']} ({path}); use an existing merge or copy directory under home, outside the checkout.")
+        if apply:
+            with installation_lock():
+                clean_checkout()
+                skillshare(protected_skillshare_command(binary, read_only=False), "sync", "--json")
+        # Native diff also includes agent definitions; verify only what skills-only sync manages.
+        results = {target["name"]: target for target in json.loads(skillshare(query, "diff", "--json"))["targets"]}
+        for target in targets:
+            result = results[target["name"]]
+            drift = any(item["kind"] == "skill" and (item["is_sync"] or item["action"] == "skip")
+                        for item in result["items"])
+            if result.get("error") or drift:
+                sys.exit(f"Skillshare target {target['name']} needs attention; see README.md for native troubleshooting.")
+        print("Skillshare verified configured skill targets.")
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        sys.exit(f"Skillshare needs attention: {error}")
+
+
+def protected_skillshare_command(binary: str, read_only: bool) -> list[str]:
+    """Return a write-protected command prefix for the resolved Skillshare binary.
+
+    read_only blocks all filesystem writes during inspection; otherwise allow
+    native configuration and target mutations while protecting the checkout.
+    Keep real paths visible. Raise OSError if protection is unavailable.
+    """
+    # Even native status/diff can migrate configuration and write operation logs.
+    if sys.platform == "darwin":
+        sandbox = shutil.which("sandbox-exec")
+        if sandbox:
+            if read_only:
+                profile = '(version 1)(allow default)(deny file-write*)(allow file-write* (literal "/dev/null"))'
+                return [sandbox, "-p", profile, binary]
+            profile = '(version 1)(allow default)(deny file-write* (subpath (param "CHECKOUT")))'
+            return [sandbox, "-D", f"CHECKOUT={CHECKOUT}", "-p", profile, binary]
+        raise OSError("Skillshare write protection requires macOS sandbox-exec.")
+    if sys.platform.startswith("linux"):
+        sandbox = shutil.which("bwrap")
+        if sandbox:
+            if read_only:
+                mounts = ["--ro-bind", "/", "/"]
+            else:
+                mounts = ["--bind", "/", "/", "--ro-bind", str(CHECKOUT), str(CHECKOUT)]
+            return [sandbox, *mounts, "--dev", "/dev", "--unshare-pid", "--proc", "/proc", "--", binary]
+        raise OSError("Skillshare write protection requires Bubblewrap (bwrap) on Linux.")
+    raise OSError("Skillshare requires macOS or Linux write protection.")
+
+
+def skillshare(command: list[str], *arguments: str) -> bytes:
+    """Run the installed CLI in global, noninteractive mode and return stdout.
+
+    command is the executable prefix, optionally write-protected; arguments
+    are native subcommand flags.
+    Disable background version checks. Propagate a failed command with diagnostics.
+    """
+    # The launchd job must not prompt, fetch releases or interpret shell syntax.
+    environment = dict(os.environ, SKILLSHARE_AUTO_UPDATE_CHECK="false", NO_COLOR="1")
+    result = subprocess.run([*command, *arguments, "-g"], stdin=subprocess.DEVNULL,
+                            capture_output=True, env=environment, cwd=CHECKOUT)
+    if result.returncode:
+        message = result.stderr.decode("utf-8", errors="replace").strip()
+        if not message:
+            message = result.stdout.decode("utf-8", errors="replace").strip()
+        raise OSError(f"Skillshare {' '.join(arguments)} failed: {message}")
+    # The CLI writes startup migration notices before its JSON; keep the notice visible.
+    output = result.stdout
+    if "--json" in arguments:
+        lines = output.splitlines(keepends=True)
+        migration_notice = (b"! Moving legacy data ", b"! Legacy migration failed: ",
+                            "✓ Moved legacy data ".encode())
+        while lines and lines[0].startswith(migration_notice):
+            print("Skillshare startup notice:", lines.pop(0).decode("utf-8", errors="replace").strip())
+        output = b"".join(lines)
+    return output
 
 
 @dataclass(frozen=True)
@@ -421,7 +551,7 @@ def discover_agent_connections(home: Path) -> list[AgentConnection]:
     except OSError:
         detected.append(AgentConnection("T3 Antigravity", profiles, discovery_error=True))
         return detected
-    profile_homes = sorted(path for path in profile_candidates if path.is_dir() or path.is_symlink())
+    profile_homes = sorted(path for path in profile_candidates if path.is_dir())
     if not profile_homes:
         print(f"Assistant profiles not detected: T3 Antigravity ({profiles})")
     for profile in profile_homes:
@@ -527,7 +657,7 @@ def parse_options() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--update", action="count", default=0, help="Advance clean main and install.")
-    modes.add_argument("--check", action="count", default=0, help="Check installed rules and detected assistant connections without writing or fetching.")
+    modes.add_argument("--check", action="count", default=0, help="Check installed rules, managed skills and detected assistant connections without writing or fetching.")
     modes.add_argument("--promote", action="store_true", help="Review active edits and approve source changes.")
     modes.add_argument("--recover", action="store_true", help="Review and rebuild installed rules with a private backup.")
     modes.add_argument("--record-claude-load", action="store_true", help=argparse.SUPPRESS)
@@ -651,8 +781,9 @@ def require_recovery_inputs(revision: str, sources: Sources, files: dict[Path, b
 
     Stop without publishing if the checkout becomes dirty or any reviewed input changes.
     """
-    # A clean worktree and matching inputs are required before and after creating a backup.
+    # A clean main worktree and matching inputs are required before and after creating a backup.
     clean_checkout()
+    require_main_branch()
     files_changed = local_files() != files
     revision_changed = commit_id("HEAD") != revision
     private_source_changed = private_rules() != sources.private
@@ -1011,18 +1142,23 @@ def fingerprints(revision: str, standards: bytes, preferences: bytes, contents: 
     }
 
 
-def update_main() -> None:
-    """Fetch origin/main and fast-forward local main. Reject other branches and unpublished local history."""
-    # A fast-forward alone also succeeds when local main is ahead of origin.
+def require_main_branch() -> None:
+    """Reject feature branches and detached HEAD before managing the live installation."""
     branch = git("branch", "--show-current").strip()
     if branch != b"main":
-        sys.exit("Switch to main before updating.")
+        sys.exit("Switch to main before installing, updating, recovering or checking managed skills and rules.")
+
+
+def update_main() -> None:
+    """Fetch origin/main and fast-forward local main. Reject other branches and unpublished local history."""
+    require_main_branch()
+    # A fast-forward alone also succeeds when local main is ahead of origin.
     git("fetch", "origin", "refs/heads/main")
     target = commit_id("FETCH_HEAD")
     local_commits = git("rev-list", "--max-count=1", f"{target}..HEAD")
     if local_commits:
         sys.exit("Local main has separate commits. Inspect git log before retrying.")
-    git("merge", "--ff-only", target)
+    git("merge", "--ff-only", "--no-overwrite-ignore", target)
 
 
 def commit_id(reference: str) -> str:

@@ -1,0 +1,14 @@
+interface:
+  display_name: Persistent Objective Execution
+  short_description: Run bounded, resumable engineering objectives
+  default_prompt: Use $persistent-objective-execution to execute this objective autonomously
+    within my budget, resuming verified progress.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

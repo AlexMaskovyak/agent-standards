@@ -25,8 +25,14 @@ class InstallationTests(unittest.TestCase):
         # Isolate both Git configuration and the installed files.
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.home = Path(folder.name)
-        self.environment = dict(os.environ, HOME=str(self.home))
+        self.home = Path(folder.name).resolve()
+        self.environment = dict(os.environ, HOME=str(self.home),
+                                XDG_CONFIG_HOME=str(self.home / ".config"),
+                                XDG_DATA_HOME=str(self.home / ".local" / "share"),
+                                XDG_CACHE_HOME=str(self.home / ".cache"),
+                                XDG_STATE_HOME=str(self.home / ".local" / "state"),
+                                SKILLSHARE_CONFIG=str(self.home / ".config" / "skillshare" / "config.yaml"),
+                                SKILLSHARE_AUTO_UPDATE_CHECK="false")
         self.directory = self.home / ".agents"
         self.directory.mkdir()
         self.rules = self.directory / "AGENTS.md"
@@ -62,6 +68,265 @@ class InstallationTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode == 0, succeeds, f"{options}: {result.stdout}{result.stderr}")
         return result.stdout
+
+    def publish_skill(self, name: str, contents: str) -> Path:
+        """Commit a synthetic named skill with UTF-8 contents and return its checkout path."""
+        source = self.upstream / "skills" / name / "SKILL.md"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(contents)
+        self.git("-C", str(self.upstream), "add", "skills")
+        self.publish("Check regressions.\n")
+        return self.checkout / "skills" / name
+
+    def skillshare(self, *arguments: str) -> str:
+        """Run native global Skillshare arguments in the disposable checkout and return stdout."""
+        result = subprocess.run(["skillshare", *arguments, "-g"], cwd=self.checkout,
+                                env=self.environment, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, f"{arguments}: {result.stdout}{result.stderr}")
+        return result.stdout
+
+    def configure_skillshare(self, *targets: tuple[str, Path]) -> None:
+        """Initialize canonical Skillshare and explicitly register named, existing or new target paths."""
+        self.git("-C", str(self.checkout), "pull", "--ff-only", "origin", "main")
+        self.skillshare("init", "--source", str(self.checkout / "skills"), "--no-copy", "--no-git",
+                        "--no-skill", "--no-targets", "--mode", "merge")
+        for name, path in targets:
+            path.mkdir(parents=True, exist_ok=True)
+            self.skillshare("target", "add", name, str(path))
+        configured = json.loads(self.skillshare("target", "list", "--json"))["targets"]
+        self.assertEqual({target["name"] for target in configured}, {name for name, path in targets},
+                         "Native target registration must include every explicitly selected target")
+
+    def test_skillshare_configuration_requires_explicit_native_setup(self) -> None:
+        """An unattended installer must not initialize Skillshare or create provider targets."""
+        self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        config = Path(self.environment["SKILLSHARE_CONFIG"])
+
+        # Both operations must report the missing setup without creating it.
+        self.install("--update", succeeds=False)
+        self.install("--check", succeeds=False)
+        self.assertFalse(config.exists(), "Initialize Skillshare explicitly, never through the installer")
+        self.assertFalse((self.directory / "skills").exists(), "Do not create unconfigured targets")
+
+    def test_skillshare_native_targets_update_and_check_without_managing_provider_lifecycle(self) -> None:
+        """Only explicitly selected targets receive committed changes; checks never make repairs."""
+        source = self.publish_skill("frontend-testing", "Original behavior.\n")
+        shared = self.directory / "skills"
+        custom = self.home / "custom-target" / "skills"
+        self.environment["SKILLSHARE_CONFIG"] = str(self.home / "custom-config" / "config.yaml")
+        self.configure_skillshare(("universal", shared), ("custom", custom))
+        self.skillshare("target", "custom", "--mode", "copy")
+        config = Path(self.environment["SKILLSHARE_CONFIG"])
+        original_config = config.read_bytes()
+        legacy_registry = config.with_name("registry.yaml")
+        legacy_registry.write_text("skills:\n  - name: frontend-testing\n    source: local/synthetic-helper\n")
+        original_registry = legacy_registry.read_bytes()
+        unrelated = shared / "local-helper" / "SKILL.md"
+        unrelated.parent.mkdir()
+        unrelated.write_text("Local skill.\n")
+        self.private.write_text("Private rules.\n")
+        claude = self.home / ".claude" / "CLAUDE.md"
+        claude.parent.mkdir()
+        claude.write_text("@../.agents/AGENTS.md\n")
+
+        # Native sync may distribute skills but must not invent targets, collect local skills or dirty Git.
+        self.install("--update")
+        self.install("--check")
+        self.assertEqual(config.read_bytes(), original_config, "Preserve the native target selection")
+        self.assertFalse((claude.parent / "skills").exists(), "Do not register the unconfigured provider")
+        self.assertFalse((self.checkout / legacy_registry.name).exists(), "Do not migrate local metadata into Git")
+        self.assertEqual(legacy_registry.read_bytes(), original_registry, "Preserve the local registry")
+        self.assertEqual((shared / source.name).resolve(strict=True), source, "Link the canonical skill")
+        self.assertEqual((custom / source.name / "SKILL.md").read_text(), "Original behavior.\n",
+                         "Synchronize the selected copy target")
+
+        # Native diff must detect drift without appending logs, changing config, or repairing the target.
+        missing = custom / source.name
+        shutil.rmtree(missing)
+        operations = self.home / ".local" / "state" / "skillshare" / "logs" / "operations.log"
+        original_log = operations.read_bytes()
+        self.environment["SKILLSHARE_CONFIG"] = os.path.relpath(config, self.checkout)
+        self.install("--check", succeeds=False)
+        self.assertFalse(missing.exists(), "Checking cannot repair the missing link")
+        self.assertEqual(operations.read_bytes(), original_log, "Checking cannot append operation history")
+        self.assertEqual(config.read_bytes(), original_config, "Checking cannot change configuration")
+
+        # The next update pulls main and lets native sync converge the configured targets.
+        self.publish_skill(source.name, "Updated behavior.\n")
+        survivor = self.publish_skill("another-helper", "Another canonical skill.\n")
+        self.install("--update")
+        self.install("--check")
+        for root in (shared, custom):
+            self.assertEqual((root / source.name / "SKILL.md").read_text(), "Updated behavior.\n",
+                             f"Propagate committed updates at {root}")
+            self.assertEqual((root / survivor.name / "SKILL.md").read_text(), "Another canonical skill.\n",
+                             f"Publish the new skill at {root}")
+        self.assertEqual(unrelated.read_text(), "Local skill.\n", "Preserve unrelated local skills")
+        self.assertEqual(self.private.read_text(), "Private rules.\n", "Preserve private rules")
+        self.assertEqual(config.read_bytes(), original_config, "Never rewrite the native target selection")
+        status = subprocess.check_output(["git", "status", "--porcelain"], cwd=self.checkout, env=self.environment)
+        self.assertEqual(status, b"", "Automatic synchronization must leave the checkout clean")
+
+        # Ignored files cannot be published by native sync; Git index flags cannot hide source changes either.
+        extra = source / "private.txt"
+        with (self.checkout / ".git" / "info" / "exclude").open("a") as excludes:
+            excludes.write(f"\n/{extra.relative_to(self.checkout)}\n")
+        extra.write_text("Private generated file.\n")
+        self.install("--check", succeeds=False)
+        self.install("--update", succeeds=False)
+        self.assertFalse((custom / source.name / extra.name).exists(), "Never copy an ignored source file")
+        self.assertEqual(extra.read_text(), "Private generated file.\n", "Preserve the local ignored file")
+        extra.unlink()
+        tracked = str((source / "SKILL.md").relative_to(self.checkout))
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                self.git("-C", str(self.checkout), "update-index", f"--{flag}", tracked)
+                self.install("--check", succeeds=False)
+                self.install("--update", succeeds=False)
+                self.git("-C", str(self.checkout), "update-index", f"--no-{flag}", tracked)
+
+    def test_skillshare_native_collection_and_edit_are_explicit_public_changes(self) -> None:
+        """Native collect and symlink editing remain user actions, not automatic publication paths."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        target = self.directory / "skills"
+        self.configure_skillshare(("universal", target))
+        self.install("--update")
+        linked = target / source.name / "SKILL.md"
+        linked.write_text("Proposed correction.\n")
+        self.assertEqual((source / "SKILL.md").read_text(), "Proposed correction.\n", "Edit the live canonical source")
+        local = target / "new-helper" / "SKILL.md"
+        local.parent.mkdir()
+        local.write_text("Collected behavior.\n")
+
+        # Collect through native Skillshare, then refuse to overwrite or publish pending review changes.
+        self.skillshare("collect", "universal", "--json")
+        collected = source.parent / local.parent.name / "SKILL.md"
+        self.assertEqual(collected.read_text(), local.read_text(), "Collect the local skill into canonical source")
+        self.install("--update", succeeds=False)
+        self.assertEqual(local.read_text(), "Collected behavior.\n", "Preserve unreviewed local content")
+
+        # Review and commit explicitly; move the local copy out of the way before native merge sync.
+        self.git("-C", str(self.checkout), "add", "skills")
+        self.git("-C", str(self.checkout), "-c", "user.name=Tester", "-c", "user.email=test@example.org",
+                 "commit", "-qm", "Review collected skill and correction")
+        backup = self.home / "local-helper-backup"
+        local.parent.rename(backup)
+        self.skillshare("sync", "--json")
+        self.install()
+        self.install("--check")
+        self.assertEqual(local.parent.resolve(strict=True), collected.parent, "Native sync links the reviewed skill")
+        self.assertEqual((backup / "SKILL.md").read_text(), "Collected behavior.\n", "Preserve the deliberate backup")
+        self.assertEqual(linked.read_text(), "Proposed correction.\n", "Preserve the reviewed edit")
+
+    def test_skillshare_checks_skill_drift_without_synchronizing_agent_definitions(self) -> None:
+        """Native agent definition drift must not block an otherwise converged skills-only update or check."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        agent = self.upstream / "agents" / "example.md"
+        agent.parent.mkdir()
+        agent.write_text("---\nname: example\ndescription: Test agent definition\n---\nLocal agent.\n")
+        self.git("-C", str(self.upstream), "add", "agents")
+        self.publish("Check regressions.\n")
+        claude = self.home / ".claude"
+        self.configure_skillshare(("claude", claude / "skills"))
+        (claude / "CLAUDE.md").write_text("@../.agents/AGENTS.md\n")
+
+        # Synchronize skills while leaving native agent definitions untouched, even if their diff has drift.
+        self.install("--update")
+        self.install("--check")
+        installed = claude / "skills" / source.name
+        self.assertEqual(installed.resolve(strict=True), source, "Connect the canonical skill")
+        self.assertFalse((claude / "agents" / agent.name).exists(), "Do not synchronize the unrelated agent definition")
+
+        # A missing skill is still actionable drift, and checking must not repair it.
+        installed.unlink()
+        self.install("--check", succeeds=False)
+        self.assertFalse(installed.exists(), "Leave the missing skill untouched during checking")
+
+    def test_skillshare_missing_registered_target_requires_native_removal(self) -> None:
+        """Reject missing target directories without recreating or unregistering them automatically."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        shared = self.directory / "skills"
+        removed = self.home / "deleted-profile" / "skills"
+        self.configure_skillshare(("universal", shared), ("custom", removed))
+        self.install("--update")
+        config = Path(self.environment["SKILLSHARE_CONFIG"])
+        original_config = config.read_bytes()
+        shutil.rmtree(removed.parent)
+
+        # A registered but missing destination is a configuration error, not authority to repair it.
+        for option in ("--check", "--update"):
+            with self.subTest(option=option):
+                self.install(option, succeeds=False)
+                self.assertFalse(removed.parent.exists(), "Never recreate the deleted profile")
+                self.assertEqual(config.read_bytes(), original_config, "Never unregister the user's target")
+        self.skillshare("target", "remove", "custom")
+        self.install("--update")
+        self.install("--check")
+        self.assertEqual((shared / source.name).resolve(strict=True), source, "The remaining configured target works")
+
+    def test_skillshare_configured_target_inside_checkout_is_rejected(self) -> None:
+        """A native target may not point to the public checkout even when it already exists."""
+        self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        shared = self.directory / "skills"
+        self.configure_skillshare(("universal", shared))
+        self.install("--update")
+        unsafe = self.checkout / "unsafe-target" / "skills"
+        unsafe.mkdir(parents=True)
+        self.skillshare("target", "add", "unsafe", str(unsafe))
+
+        # Reject the configured destination before native sync can write into the source checkout.
+        self.install("--check", succeeds=False)
+        self.install("--update", succeeds=False)
+        self.assertEqual(list(unsafe.iterdir()), [], "Never synchronize into the public checkout")
+
+    def test_skillshare_foreign_source_and_registered_projects_are_preserved(self) -> None:
+        """Do not synchronize an unrelated global source or a configured repository project."""
+        source = self.publish_skill("frontend-testing", "Canonical behavior.\n")
+        foreign = self.home / "foreign" / "skills"
+        foreign_skill = foreign / "foreign-helper" / "SKILL.md"
+        foreign_skill.parent.mkdir(parents=True)
+        foreign_skill.write_text("Foreign behavior.\n")
+        target = self.home / "external-target" / "skills"
+        target.mkdir(parents=True)
+        config = Path(self.environment["SKILLSHARE_CONFIG"])
+        self.skillshare("init", "--source", str(foreign), "--no-copy", "--no-git", "--no-skill", "--no-targets")
+        self.skillshare("target", "add", "custom", str(target))
+        original_config = config.read_bytes()
+        self.install("--update", succeeds=False)
+        self.install("--check", succeeds=False)
+        self.assertEqual(config.read_bytes(), original_config, "Preserve unrelated Skillshare settings")
+        self.assertEqual(list(target.iterdir()), [], "Never synchronize the unrelated source")
+
+        # Deliberately select the canonical source, but register a separate project outside global scope.
+        config.unlink()
+        self.configure_skillshare(("custom", target))
+        project = self.home / "independent-project"
+        self.git("init", "-q", "-b", "main", str(project))
+        self.skillshare("project", "add", str(project), "--target", "claude")
+        original_config = config.read_bytes()
+        self.install("--update", succeeds=False)
+        self.install("--check", succeeds=False)
+        self.assertEqual(config.read_bytes(), original_config, "Preserve registered project configuration")
+        self.assertFalse((project / ".claude").exists(), "Never modify registered projects from the global updater")
+        self.assertFalse((target / source.name).exists(), "Reject the project before global synchronization")
+
+    def test_update_refuses_to_overwrite_ignored_local_files(self) -> None:
+        """Upstream additions must not destroy ignored local work, even outside the skill source."""
+        self.install()
+        private_file = self.checkout / "local-settings.txt"
+        private_file.write_text("Private local settings.\n")
+        with (self.checkout / ".git" / "info" / "exclude").open("a") as excludes:
+            excludes.write("\n/local-settings.txt\n")
+        original_state = self.state.read_bytes()
+        remote_file = self.upstream / private_file.name
+        remote_file.write_text("Different shared settings.\n")
+        self.git("-C", str(self.upstream), "add", str(remote_file))
+        self.publish("New shared rules.\n")
+
+        # Refuse the fast-forward rather than overwrite the ignored file or publish a new checkpoint.
+        self.install("--update", succeeds=False)
+        self.assertEqual(private_file.read_text(), "Private local settings.\n", "Preserve ignored local work")
+        self.assertEqual(self.state.read_bytes(), original_state, "Preserve the installed checkpoint")
 
     def test_check_reports_source_changes_without_rewriting_installed_files(self) -> None:
         """A private edit is pending until installed and remains separate from public rules."""

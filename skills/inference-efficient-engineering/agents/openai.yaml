@@ -1,0 +1,15 @@
+interface:
+  display_name: Inference-Efficient Engineering
+  short_description: Automate repeatable work and route reasoning economically
+  default_prompt: Use $inference-efficient-engineering to execute this engineering
+    objective with deterministic tooling, economical delegation, and uncompromised
+    verification.
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true
